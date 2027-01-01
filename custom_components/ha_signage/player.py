@@ -12,6 +12,7 @@ import time
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.network import get_url
 
 from .const import (
     CONF_FILES,
@@ -21,8 +22,12 @@ from .const import (
     CONF_SHUFFLE,
     DEFAULT_PICTURE_SECONDS,
     DOMAIN,
+    RTSP_PROXY_URL,
     THUMB_URL,
+    is_rtsp_url,
     playlist_items,
+    rtsp_label,
+    rtsp_stream_id,
     signal_screen_update,
 )
 from .media import MediaLibrary
@@ -138,6 +143,18 @@ class ScreenPlayer:
                 item = items[i]
                 rel = item["file"]
                 item_duration = item["duration"]
+                if is_rtsp_url(rel):
+                    if not await self._play_rtsp(rel, item.get("title")):
+                        await asyncio.sleep(RETRY_SECONDS)
+                        i += 1
+                        continue
+                    played = True
+                    seconds = float(item_duration) if item_duration is not None else None
+                    self.now_seconds = seconds
+                    self._changed()
+                    _, step = await self._wait(seconds)
+                    i = max(0, i + step)
+                    continue
                 info = await self.library.async_info(rel)
                 if info is None:
                     i += 1
@@ -185,8 +202,9 @@ class ScreenPlayer:
                 self._changed()
                 await asyncio.sleep(EMPTY_WAIT_SECONDS)
 
-    async def _wait(self, seconds: float) -> tuple[bool, int]:
+    async def _wait(self, seconds: float | None) -> tuple[bool, int]:
         """Wait while the file shows; paused waits stop the clock.
+        If seconds is None, wait indefinitely until skipped or stopped.
         Returns (timed_out, step)."""
         loop = asyncio.get_running_loop()
         remaining = seconds
@@ -195,16 +213,56 @@ class ScreenPlayer:
             if self._jump:
                 step, self._jump = self._jump, 0
                 return False, step
-            if remaining <= 0:
+            if remaining is not None and remaining <= 0:
                 return True, 1
             started, was_paused = loop.time(), self.paused
+            timeout = None if (was_paused or remaining is None) else remaining
             try:
-                async with asyncio.timeout(None if was_paused else remaining):
+                async with asyncio.timeout(timeout):
                     await self._wake.wait()
             except TimeoutError:
                 return True, 1
-            if not was_paused:  # paused: the clock stands still
+            if not was_paused and remaining is not None:  # paused: the clock stands still
                 remaining -= loop.time() - started
+
+    async def _play_rtsp(self, url: str, title: str | None = None) -> bool:
+        """Cast an RTSP stream to a Cast TV via Home Assistant's RTSP proxy."""
+        sid = rtsp_stream_id(url)
+        signed = async_sign_path(
+            self.hass,
+            RTSP_PROXY_URL.format(stream_id=sid),
+            timedelta(days=2),
+            use_content_user=True,
+        )
+        base = get_url(self.hass, prefer_external=False).rstrip("/")
+        stream_url = f"{base}{signed}&format=mp4"
+        label = title or rtsp_label(url)
+        try:
+            async with asyncio.timeout(30):
+                await self.hass.services.async_call(
+                    "media_player",
+                    "play_media",
+                    {
+                        "entity_id": self.screen[CONF_MEDIA_PLAYER],
+                        "media_content_id": stream_url,
+                        "media_content_type": "video/mp4",
+                        "extra": {"metadata": {"metadataType": 0, "title": label}},
+                    },
+                    blocking=True,
+                )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "%s: could not play RTSP %s: %s", self.screen[CONF_MEDIA_PLAYER], label, err
+            )
+            return False
+        self.now_showing = label
+        self.now_file = url
+        self.now_kind = "video"
+        self.now_thumb_url = None
+        self.now_started = time.time()
+        self.now_seconds = None
+        self._changed()
+        return True
 
     async def _play(self, rel: str, info: dict, *, reset_started: bool = True) -> bool:
         title = self.library.title(rel)

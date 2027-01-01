@@ -128,6 +128,14 @@ input[type=time] { font:inherit; font-size:15px; color:var(--primary-text-color)
 .pl-item .drag-handle:active { cursor:grabbing; }
 .pl-item.dragging { opacity:.4; }
 .pl-item.drag-over { outline:2px solid var(--primary-color); outline-offset:-2px; }
+.rtsp-add { display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; margin-top:12px; padding-top:12px; border-top:1px dashed var(--divider-color); }
+.rtsp-add .field.url { flex:3; min-width:220px; }
+.rtsp-add .field.rlabel { flex:1.5; min-width:130px; }
+.rtsp-add .field.rdur { flex:0 0 120px; }
+.http-hint { font-size:12px; color:var(--secondary-text-color); display:flex; align-items:center; gap:6px; background:var(--secondary-background-color);
+  padding:6px 10px; border-radius:6px; }
+.http-hint code { font-family:monospace; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.http-hint button { background:none; border:none; color:var(--primary-color); cursor:pointer; padding:2px; line-height:0; }
 `;
 
 class SignagePanel extends HTMLElement {
@@ -422,8 +430,13 @@ class SignagePanel extends HTMLElement {
         <div class="thumb">${s.now_thumb && s.enabled ? `<img src="${esc(s.now_thumb)}" alt="">` : `<ha-icon icon="${s.enabled ? "mdi:television" : "mdi:television-off"}"></ha-icon>`}</div>
         <div class="body">
           <div class="row"><div class="name">${esc(s.name)}</div><span class="enable-slot"></span></div>
-          <div class="row"><div class="secondary">${!s.enabled ? "Disabled" : s.now_title ? `Showing ${esc(s.now_title)}` : s.kind === "pc" ? "Wall PC" : "Cast TV"}</div>
+          <div class="row"><div class="secondary">${!s.enabled ? "Disabled" : s.now_title ? `Showing ${esc(s.now_title)}` : s.kind === "pc" ? "Display" : "Cast TV"}</div>
             ${s.enabled ? `<span class="chip ${esc(s.state)}">${stateText[s.state] || esc(s.state)}</span>` : ""}</div>
+          ${s.kind === "pc" ? `<div class="http-hint" title="HTTP playlist endpoint for displays that cannot reach MQTT (use a Home Assistant Long-Lived Access Token)">
+            <ha-icon icon="mdi:api" style="--mdc-icon-size:16px"></ha-icon>
+            <code>/api/ha_signage/display/${esc(s.id)}/playlist</code>
+            <button class="copy-http" data-url="/api/ha_signage/display/${esc(s.id)}/playlist" title="Copy full HTTP URL"><ha-icon icon="mdi:content-copy" style="--mdc-icon-size:16px"></ha-icon></button>
+          </div>` : ""}
           <div class="row">
             <label class="field">Playlist
               <select class="playlist">${playlists.map((p) => `<option ${p.name === s.playlist ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
@@ -461,6 +474,11 @@ class SignagePanel extends HTMLElement {
       });
       card.querySelector(".startstop")?.addEventListener("click", () =>
         this._call({ type: "ha_signage/screen_power", screen_id: s.id, on: s.state !== "playing" }, `${s.name} ${s.state === "playing" ? "stopped" : "started"}`));
+      card.querySelector(".copy-http")?.addEventListener("click", async (e) => {
+        const full = `${location.origin}${e.currentTarget.dataset.url}`;
+        try { await navigator.clipboard.writeText(full); this._toast(`Copied ${full}`); }
+        catch (_) { this._toast(full); }
+      });
       if (this._editing === s.id) this._bindScheduleEditor(card, s);
     });
   }
@@ -569,19 +587,21 @@ class SignagePanel extends HTMLElement {
     this._selected = name;
     const pl = this._data.playlists.find((p) => p.name === name);
     const items = new Map();
+    const titles = new Map();
     if (pl) {
       for (const it of pl.items || []) {
         items.set(it.file, it.duration ?? null);
+        if (it.title && /^rtsps?:\/\//i.test(it.file)) titles.set(it.file, it.title);
       }
     }
     this._draft = pl
-      ? { old_name: pl.name, name: pl.name, items, picture_seconds: pl.picture_seconds, shuffle: pl.shuffle }
-      : { old_name: null, name: "", items: new Map(), picture_seconds: 150, shuffle: true };
+      ? { old_name: pl.name, name: pl.name, items, titles, picture_seconds: pl.picture_seconds, shuffle: pl.shuffle }
+      : { old_name: null, name: "", items: new Map(), titles: new Map(), picture_seconds: 150, shuffle: true };
     this._draft.base = this._draftKey(this._draft);
   }
 
   _draftKey(d) {
-    return JSON.stringify([d.name.trim(), [...d.items.entries()], Number(d.picture_seconds), !!d.shuffle]);
+    return JSON.stringify([d.name.trim(), [...d.items.entries()], [...d.titles.entries()], Number(d.picture_seconds), !!d.shuffle]);
   }
 
   // true when the playlist editor has changes that aren't saved yet
@@ -590,6 +610,15 @@ class SignagePanel extends HTMLElement {
   }
 
   _itemMeta(rel) {
+    if (/^rtsps?:\/\//i.test(rel)) {
+      let label = "RTSP stream";
+      try {
+        const u = new URL(rel);
+        label = `${u.hostname}${u.port ? `:${u.port}` : ""}${u.pathname || ""}` || label;
+      } catch (_) { /* keep fallback */ }
+      const custom = this._draft?.titles?.get(rel) || this._fileMeta.get(rel)?.title;
+      return { name: rel, title: custom || label, kind: "rtsp", duration: null, thumb: null };
+    }
     const m = this._fileMeta.get(rel);
     if (m) return m;
     const ext = (rel.split(".").pop() || "").toLowerCase();
@@ -603,14 +632,18 @@ class SignagePanel extends HTMLElement {
     const { screens } = this._data;
     const users = d.old_name ? screens.filter((s) => s.playlist === d.old_name).map((s) => s.name) : [];
     let secs = 0;
+    let hasForever = false;
     for (const [rel, customDur] of d.items.entries()) {
       const m = this._itemMeta(rel);
       if (customDur != null && customDur > 0) secs += Number(customDur);
+      else if (m.kind === "rtsp") hasForever = true;
       else if (m.kind === "video") secs += m.duration || 0;
       else secs += Number(d.picture_seconds) || 0;
     }
-    const loop = secs >= 60 ? ` · about ${Math.round(secs / 60)} min a loop` : secs ? ` · ${Math.round(secs)} s a loop` : "";
-    return `${d.items.size} file${d.items.size === 1 ? "" : "s"}${loop}${users.length ? ` · on ${users.map(esc).join(", ")}` : ""}`;
+    const loop = hasForever
+      ? " · includes continuous RTSP stream"
+      : secs >= 60 ? ` · about ${Math.round(secs / 60)} min a loop` : secs ? ` · ${Math.round(secs)} s a loop` : "";
+    return `${d.items.size} item${d.items.size === 1 ? "" : "s"}${loop}${users.length ? ` · on ${users.map(esc).join(", ")}` : ""}`;
   }
 
   // refresh the bar at the top of the editor without redrawing the thumbnails
@@ -631,20 +664,31 @@ class SignagePanel extends HTMLElement {
     }
     return `<div class="pl-items">${entries.map(([rel, customDur]) => {
       const m = this._itemMeta(rel);
+      const isRtsp = m.kind === "rtsp";
       const isVid = m.kind === "video";
-      const folder = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
-      const sub = [isVid ? `Video${m.duration ? ` · ${fmtTime(m.duration)}` : ""}` : "Image", folder].filter(Boolean).join(" · ");
+      const folder = !isRtsp && rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+      const sub = isRtsp
+        ? "RTSP stream · proxied via Home Assistant for remote displays"
+        : [isVid ? `Video${m.duration ? ` · ${fmtTime(m.duration)}` : ""}` : "Image", folder].filter(Boolean).join(" · ");
+      const icon = isRtsp ? "mdi:cctv" : isVid ? "mdi:movie-outline" : "mdi:file-image";
+      const durLabel = isRtsp ? "Duration (s)" : isVid ? "Loop (s)" : "Duration (s)";
+      const durPlaceholder = isRtsp ? "Forever" : isVid ? "Play once" : `Default (${d.picture_seconds})`;
+      const durTitle = isRtsp
+        ? "Leave empty to show this RTSP stream forever; set seconds to show it for that duration"
+        : isVid
+          ? "Leave empty to play once; set seconds to loop this video for that duration"
+          : "Display duration in seconds for this image; leave empty to use the playlist default";
       return `<div class="pl-item" draggable="true" data-file="${esc(rel)}">
         <span class="drag-handle" title="Drag to reorder"><ha-icon icon="mdi:drag" style="--mdc-icon-size:20px"></ha-icon></span>
-        <div class="mini-thumb">${m.thumb ? `<img src="${esc(m.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${isVid ? "mdi:movie-outline" : "mdi:file-image"}"></ha-icon>`}</div>
+        <div class="mini-thumb">${m.thumb ? `<img src="${esc(m.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${icon}"></ha-icon>`}</div>
         <div class="info">
-          <div class="ititle" title="${esc(rel)}">${esc(m.title)}</div>
+          <div class="ititle" title="${esc(isRtsp ? m.title : rel)}">${esc(m.title)}</div>
           <div class="ipath">${esc(sub)}</div>
         </div>
-        <label class="dur-field" title="${isVid ? "Leave empty to play once; set seconds to loop this video for that duration" : "Display duration in seconds for this image; leave empty to use the playlist default"}">
-          ${isVid ? "Loop (s)" : "Duration (s)"}
+        <label class="dur-field" title="${durTitle}">
+          ${durLabel}
           <input class="item-dur" type="number" min="1" max="86400" value="${customDur ?? ""}"
-            placeholder="${isVid ? "Play once" : `Default (${d.picture_seconds})`}">
+            placeholder="${durPlaceholder}">
         </label>
         <button class="rm" title="Remove from playlist"><ha-icon icon="mdi:close" style="--mdc-icon-size:18px"></ha-icon></button>
       </div>`;
@@ -662,6 +706,7 @@ class SignagePanel extends HTMLElement {
       });
       row.querySelector(".rm").addEventListener("click", () => {
         d.items.delete(rel);
+        d.titles.delete(rel);
         onChanged(rel);
       });
       row.addEventListener("dragstart", (e) => {
@@ -734,6 +779,12 @@ class SignagePanel extends HTMLElement {
             ${d.items.size ? `<button class="btn text clear-all">Clear all</button>` : ""}
           </div>
           <div class="selected-wrap">${this._renderSelectedItems(d)}</div>
+          <div class="rtsp-add">
+            <label class="field url">Add RTSP stream URL<input type="text" class="rtsp-url" placeholder="rtsp://192.168.1.50:554/stream1"></label>
+            <label class="field rlabel">Label (optional)<input type="text" class="rtsp-label" placeholder="Lobby camera"></label>
+            <label class="field rdur" title="Leave empty to play forever">Duration (s)<input type="number" class="rtsp-dur" min="1" max="86400" placeholder="Forever"></label>
+            <button class="btn text add-rtsp"><ha-icon icon="mdi:cctv" style="--mdc-icon-size:18px"></ha-icon> Add RTSP</button>
+          </div>
         </div>
         <div class="pl-section browse-section">
           <div class="pl-section-head">
@@ -794,7 +845,24 @@ class SignagePanel extends HTMLElement {
     };
 
     this._bindSelectedItems(c.querySelector(".selected-wrap"), d, () => { fileTiles.forEach(paint); refreshSelectedUI(); });
-    c.querySelector(".clear-all")?.addEventListener("click", () => { d.items.clear(); fileTiles.forEach(paint); refreshSelectedUI(); });
+    c.querySelector(".clear-all")?.addEventListener("click", () => { d.items.clear(); d.titles.clear(); fileTiles.forEach(paint); refreshSelectedUI(); });
+    c.querySelector(".add-rtsp")?.addEventListener("click", () => {
+      const urlEl = c.querySelector(".rtsp-url");
+      const labelEl = c.querySelector(".rtsp-label");
+      const durEl = c.querySelector(".rtsp-dur");
+      const url = urlEl.value.trim();
+      if (!/^rtsps?:\/\/.+/i.test(url)) return this._toast("Enter a valid rtsp:// or rtsps:// URL");
+      const rawDur = durEl.value.trim();
+      const dur = rawDur === "" ? null : Number(rawDur);
+      if (dur !== null && (!(dur >= 1) || dur > 86400)) return this._toast("Duration must be between 1 and 86400 seconds");
+      d.items.set(url, dur);
+      const label = labelEl.value.trim();
+      if (label) d.titles.set(url, label);
+      urlEl.value = "";
+      labelEl.value = "";
+      durEl.value = "";
+      refreshSelectedUI();
+    });
 
     c.querySelectorAll(".pchip").forEach((b) => b.addEventListener("click", () => {
       if (b.dataset.name === (d.old_name ?? "")) return;
@@ -854,11 +922,12 @@ class SignagePanel extends HTMLElement {
     if (!(d.picture_seconds >= 1)) return this._toast("Default image time needs at least 1 second");
     const payloadFiles = [];
     for (const [file, dur] of d.items.entries()) {
+      const title = d.titles.get(file) || null;
       if (dur != null) {
         if (!(dur >= 1) || dur > 86400) return this._toast(`Duration for ${file} must be between 1 and 86400 seconds`);
-        payloadFiles.push({ file, duration: Math.round(dur) });
+        payloadFiles.push({ file, duration: Math.round(dur), ...(title ? { title } : {}) });
       } else {
-        payloadFiles.push({ file, duration: null });
+        payloadFiles.push({ file, duration: null, ...(title ? { title } : {}) });
       }
     }
     this._saving = true;

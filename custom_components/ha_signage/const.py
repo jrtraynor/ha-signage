@@ -1,5 +1,8 @@
 """Constants for Signage."""
 
+import hashlib
+from urllib.parse import urlsplit
+
 DOMAIN = "ha_signage"
 PLATFORMS = ["switch", "select", "media_player"]
 
@@ -36,6 +39,9 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 
 THUMB_URL = "/api/ha_signage/thumb/{key}"
+RTSP_PROXY_URL = "/api/ha_signage/rtsp/{stream_id}"
+DISPLAY_PLAYLIST_URL = "/api/ha_signage/display/{screen_id}/playlist"
+DISPLAY_STATUS_URL = "/api/ha_signage/display/{screen_id}/status"
 
 
 def signal_screen_update(screen_id: str) -> str:
@@ -43,10 +49,29 @@ def signal_screen_update(screen_id: str) -> str:
     return f"{DOMAIN}_update_{screen_id}"
 
 
+def is_rtsp_url(value: str) -> bool:
+    """Return True if value is an RTSP/RTSPS stream URL."""
+    return isinstance(value, str) and value.strip().lower().startswith(("rtsp://", "rtsps://"))
+
+
+def rtsp_stream_id(url: str) -> str:
+    """Stable 16-char hex ID for an RTSP stream URL (used for the HA proxy endpoint)."""
+    return hashlib.sha1(url.strip().encode()).hexdigest()[:16]
+
+
+def rtsp_label(url: str) -> str:
+    """Human-readable label for an RTSP URL with credentials stripped."""
+    parsed = urlsplit(url.strip())
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    path = parsed.path or ""
+    return f"{host}{port}{path}" or "RTSP stream"
+
+
 def normalize_playlist_item(entry: str | dict) -> dict[str, str | int | None]:
-    """Normalize a playlist item (legacy string path or {file, duration} dict)."""
+    """Normalize a playlist item (legacy string path or {file, duration, title} dict)."""
     if isinstance(entry, str):
-        return {"file": entry, "duration": None}
+        return {"file": entry, "duration": None, "title": None}
     file_path = str(entry.get("file", "")).strip()
     raw_duration = entry.get("duration")
     duration: int | None = None
@@ -54,7 +79,9 @@ def normalize_playlist_item(entry: str | dict) -> dict[str, str | int | None]:
         val = int(raw_duration)
         if val > 0:
             duration = val
-    return {"file": file_path, "duration": duration}
+    raw_title = entry.get("title")
+    title = str(raw_title).strip() if raw_title else None
+    return {"file": file_path, "duration": duration, "title": title or None}
 
 
 def playlist_items(playlist: dict | None) -> list[dict[str, str | int | None]]:

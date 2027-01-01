@@ -10,3 +10,12 @@ MEDIA_DIR=/srv/showroom/signage
 # MQTT topic prefix; Home Assistant 0.6+ (ha_signage) uses ha_signage.
 # Set showroom_signage only if Home Assistant still runs 0.5 or older.
 #TOPIC_PREFIX=ha_signage
+
+# HTTP-only transport (for displays that can reach Home Assistant but not MQTT):
+# Set TRANSPORT=http and provide a Home Assistant Long-Lived Access Token.
+#TRANSPORT=http
+#HA_TOKEN_FILE=/home/display/.config/showroom/ha-token
+#POLL_SECONDS=30
+
+# Proxy RTSP streams through Home Assistant (yes = use HA proxy, no = direct RTSP).
+#PROXY_RTSP=yes

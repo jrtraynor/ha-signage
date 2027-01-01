@@ -31,8 +31,12 @@ from .const import (
     MQTT_PREFIX,
     PC_REPUBLISH_HOURS,
     PC_URL_DAYS,
+    RTSP_PROXY_URL,
     THUMB_URL,
+    is_rtsp_url,
     playlist_items,
+    rtsp_label,
+    rtsp_stream_id,
     signal_screen_update,
 )
 from .media import MediaLibrary
@@ -62,13 +66,19 @@ class PcScreen:
         self.status_received: float | None = None
         self._unsubs: list = []
         self._thumbs: dict[str, tuple[str, float]] = {}  # file: (signed url, when)
+        self._pending_commands: list[str] = []
+        self._mqtt_ready = False
 
     async def async_start(self) -> None:
         from homeassistant.components import mqtt
 
         if not await mqtt.async_wait_for_mqtt_client(self.hass):
-            _LOGGER.error("MQTT is not set up: PC screen %s can't work", self.screen_id)
+            _LOGGER.info(
+                "MQTT is not set up: display %s will be available over HTTP only",
+                self.screen_id,
+            )
             return
+        self._mqtt_ready = True
         self._unsubs.append(
             await mqtt.async_subscribe(
                 self.hass, f"{self.topic}/status", self._status_message
@@ -89,6 +99,7 @@ class PcScreen:
         await self.async_publish_playlist()
 
     def stop(self) -> None:
+        self._mqtt_ready = False
         while self._unsubs:
             self._unsubs.pop()()
 
@@ -102,12 +113,31 @@ class PcScreen:
             or DEFAULT_PICTURE_SECONDS
         )
 
-    async def async_publish_playlist(self) -> None:
-        from homeassistant.components import mqtt
-
+    async def async_build_playlist_payload(self) -> dict:
+        """Build the playlist payload shared by MQTT and HTTP display clients."""
         files = []
         for item in playlist_items(self.playlist):
             rel = item["file"]
+            if is_rtsp_url(rel):
+                sid = rtsp_stream_id(rel)
+                proxy = async_sign_path(
+                    self.hass,
+                    RTSP_PROXY_URL.format(stream_id=sid),
+                    timedelta(days=PC_URL_DAYS),
+                    use_content_user=True,
+                )
+                entry: dict = {
+                    "name": rel,
+                    "title": item.get("title") or rtsp_label(rel),
+                    "version": sid,
+                    "url": rel,
+                    "proxy_url": proxy,
+                    "kind": "rtsp",
+                }
+                if item["duration"] is not None:
+                    entry["duration"] = item["duration"]
+                files.append(entry)
+                continue
             info = await self.library.async_info(rel)  # also makes the thumbnail
             if info is None:
                 continue
@@ -125,33 +155,66 @@ class PcScreen:
             if item["duration"] is not None:
                 entry["duration"] = item["duration"]
             files.append(entry)
-        payload = {
+        return {
             "playlist": self.screen.get(CONF_PLAYLIST),
             "picture_seconds": self.picture_seconds(),
             "shuffle": (self.playlist or {}).get(CONF_SHUFFLE, True),
             "files": files,
             "published": int(time.time()),
         }
+
+    async def async_publish_playlist(self) -> None:
+        if not self._mqtt_ready:
+            return
+        from homeassistant.components import mqtt
+
+        payload = await self.async_build_playlist_payload()
         await mqtt.async_publish(
             self.hass, f"{self.topic}/playlist", json.dumps(payload), qos=1, retain=True
         )
 
     async def async_command(self, command: str) -> None:
+        self._pending_commands.append(command)
+        if len(self._pending_commands) > 10:
+            self._pending_commands = self._pending_commands[-10:]
+        if not self._mqtt_ready:
+            return
         from homeassistant.components import mqtt
 
         await mqtt.async_publish(self.hass, f"{self.topic}/command", command, qos=1)
 
+    def pop_commands(self) -> list[str]:
+        """Return and clear queued commands for HTTP-polling display clients."""
+        cmds = list(self._pending_commands)
+        self._pending_commands.clear()
+        return cmds
+
+    def mark_http_seen(self) -> None:
+        """Mark display as online when it polls over HTTP."""
+        if not self.online:
+            self.online = True
+            async_dispatcher_send(self.hass, signal_screen_update(self.screen_id))
+
+    @callback
+    def receive_status(self, data: dict) -> None:
+        """Update display status (used by both MQTT and HTTP clients)."""
+        self.online = True
+        self.status = data
+        self.status_received = time.time()
+        async_dispatcher_send(self.hass, signal_screen_update(self.screen_id))
+        rel = self.status.get("file")
+        if rel and not is_rtsp_url(rel) and rel not in self._thumbs:
+            self.hass.async_create_task(self._async_thumb(rel))
+
     @callback
     def _status_message(self, msg) -> None:
         try:
-            self.status = json.loads(msg.payload)
+            data = json.loads(msg.payload)
         except ValueError:
             _LOGGER.warning("Bad status from %s: %s", self.screen_id, msg.payload)
             return
-        self.status_received = time.time()
-        async_dispatcher_send(self.hass, signal_screen_update(self.screen_id))
-        if (rel := self.status.get("file")) and rel not in self._thumbs:
-            self.hass.async_create_task(self._async_thumb(rel))
+        if isinstance(data, dict):
+            self.receive_status(data)
 
     @callback
     def _availability_message(self, msg) -> None:
