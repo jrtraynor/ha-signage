@@ -11,6 +11,7 @@ import copy
 from datetime import timedelta
 from pathlib import Path
 import re
+from urllib.parse import quote
 
 from aiohttp import web
 import voluptuous as vol
@@ -82,6 +83,18 @@ def _sign_thumb(hass: HomeAssistant, info: dict | None) -> str | None:
     )
 
 
+def _sign_media(hass: HomeAssistant, rel: str) -> str:
+    path = f"/media/local/{rel}"
+    signed = async_sign_path(
+        hass,
+        path,
+        timedelta(days=1),
+        use_content_user=True,
+    )
+    query = signed.split("?", 1)[1]
+    return f"{quote(path)}?{query}"
+
+
 def _name(hass: HomeAssistant, entity_id: str | None) -> str | None:
     if not entity_id:
         return None
@@ -100,6 +113,8 @@ def async_register(hass: HomeAssistant) -> None:
         ws_state,
         ws_browse,
         ws_scan_files,
+        ws_create_folder,
+        ws_rename_file,
         ws_save_playlist,
         ws_delete_playlist,
         ws_set_screen,
@@ -178,11 +193,13 @@ async def ws_state(hass, connection, msg):
             "power_name": _name(hass, screen.get(CONF_POWER_ENTITY)),
         }
         if isinstance(player, PcScreen):
-            status = player.status if player.online else {}
+            online = player.is_online
+            status = player.status if online else {}
             rel = status.get("file")
             item.update(
-                online=player.online,
-                state=status.get("state", "off") if player.online else "offline",
+                online=online,
+                last_seen=player.last_seen,
+                state=status.get("state", "off") if online else "offline",
                 now_file=rel,
                 now_title=library.title(rel) if rel else None,
             )
@@ -246,6 +263,7 @@ async def ws_browse(hass, connection, msg):
                 "kind": library.kind(rel),
                 "duration": cached.get("duration") if cached else None,
                 "thumb": _sign_thumb(hass, cached),
+                "media_url": _sign_media(hass, rel),
                 "scanned": cached is not None,
             }
         )
@@ -282,6 +300,7 @@ async def ws_scan_files(hass, connection, msg):
             "kind": library.kind(rel),
             "duration": info.get("duration"),
             "thumb": _sign_thumb(hass, info),
+            "media_url": _sign_media(hass, rel),
             "scanned": True,
         }
 
@@ -422,11 +441,117 @@ def ws_screen_power(hass, connection, msg):
 
 
 @websocket_api.websocket_command(
-    {vol.Required("type"): "ha_signage/delete_file", vol.Required("name"): str}
+    {
+        vol.Required("type"): "ha_signage/create_folder",
+        vol.Optional("path", default=""): str,
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=100)),
+    }
+)
+@websocket_api.async_response
+async def ws_create_folder(hass, connection, msg):
+    """Create a new subfolder inside the given media folder."""
+    from . import async_get_library
+
+    library = await async_get_library(hass)
+    parent_rel = msg["path"].strip().strip("/")
+    folder_name = re.sub(r"[\x00-\x1f/\\]", "", msg["name"]).strip()
+    if not folder_name or folder_name in (".", "..") or folder_name.startswith("."):
+        connection.send_error(msg["id"], "invalid", "Invalid folder name")
+        return
+    try:
+        parent = await hass.async_add_executor_job(library.resolve_folder, parent_rel)
+    except (ValueError, FileNotFoundError) as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    target = parent / folder_name
+    if await hass.async_add_executor_job(target.exists):
+        connection.send_error(msg["id"], "exists", f"Folder {folder_name} already exists")
+        return
+    await hass.async_add_executor_job(target.mkdir)
+    rel = f"{parent_rel}/{folder_name}" if parent_rel else folder_name
+    connection.send_result(msg["id"], {"name": folder_name, "path": rel})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_signage/rename_file",
+        vol.Required("old_name"): vol.All(str, vol.Strip, vol.Length(min=1)),
+        vol.Required("new_name"): vol.All(str, vol.Strip, vol.Length(min=1, max=200)),
+    }
+)
+@websocket_api.async_response
+async def ws_rename_file(hass, connection, msg):
+    """Rename a media file on disk and update any playlists referencing it."""
+    from . import async_get_library
+
+    entry = _entry(hass)
+    library = await async_get_library(hass)
+    old_rel = msg["old_name"].strip().strip("/")
+    if not await library.async_file_exists(old_rel):
+        connection.send_error(msg["id"], "not_found", "No such file")
+        return
+    old_path = (library.root / old_rel).resolve()
+    raw_new = re.sub(r"[\x00-\x1f/\\]", "", msg["new_name"]).strip()
+    if not raw_new or raw_new in (".", "..") or raw_new.startswith("."):
+        connection.send_error(msg["id"], "invalid", "Invalid file name")
+        return
+    # Preserve extension if the user omitted it
+    if not Path(raw_new).suffix:
+        raw_new += old_path.suffix
+    if Path(raw_new).suffix.lower() not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
+        connection.send_error(msg["id"], "invalid", "Unsupported file extension")
+        return
+    new_path = old_path.with_name(raw_new)
+    if new_path == old_path:
+        connection.send_result(msg["id"], {"old_name": old_rel, "new_name": old_rel, "updated_playlists": []})
+        return
+    if await hass.async_add_executor_job(new_path.exists):
+        connection.send_error(msg["id"], "exists", f"There is already a file called {raw_new}")
+        return
+    await hass.async_add_executor_job(old_path.rename, new_path)
+    parent_rel = old_rel.rsplit("/", 1)[0] if "/" in old_rel else ""
+    new_rel = f"{parent_rel}/{raw_new}" if parent_rel else raw_new
+    if old_rel in library._cache:  # noqa: SLF001
+        library._cache[new_rel] = library._cache.pop(old_rel)  # noqa: SLF001
+        library._store.async_delay_save(lambda: library._cache, 10)  # noqa: SLF001
+
+    options = copy.deepcopy(dict(entry.options))
+    updated_playlists = []
+    for pl_name, pl in options.get(CONF_PLAYLISTS, {}).items():
+        changed = False
+        new_files = []
+        for raw_item in pl.get(CONF_FILES, []):
+            item = normalize_playlist_item(raw_item)
+            if item["file"] == old_rel:
+                changed = True
+                item["file"] = new_rel
+            entry_dict: dict = {"file": item["file"]}
+            if item["duration"] is not None:
+                entry_dict["duration"] = item["duration"]
+            if item.get("title"):
+                entry_dict["title"] = item["title"]
+            new_files.append(entry_dict)
+        if changed:
+            pl[CONF_FILES] = new_files
+            updated_playlists.append(pl_name)
+    if updated_playlists:
+        _save(hass, entry, options)
+    connection.send_result(
+        msg["id"],
+        {"old_name": old_rel, "new_name": new_rel, "updated_playlists": updated_playlists},
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_signage/delete_file",
+        vol.Required("name"): str,
+        vol.Optional("force", default=False): bool,
+    }
 )
 @websocket_api.async_response
 async def ws_delete_file(hass, connection, msg):
-    """Delete a file from the media folder, if no playlist uses it."""
+    """Delete a file from the media folder (and remove it from playlists if force=True)."""
     from . import async_get_library
 
     entry = _entry(hass)
@@ -436,7 +561,7 @@ async def ws_delete_file(hass, connection, msg):
         for pl_name, pl in entry.options.get(CONF_PLAYLISTS, {}).items()
         if name in playlist_file_names(pl)
     ]
-    if used:
+    if used and not msg["force"]:
         connection.send_error(msg["id"], "in_use", "Used by playlist " + ", ".join(used))
         return
     library = await async_get_library(hass)
@@ -445,7 +570,20 @@ async def ws_delete_file(hass, connection, msg):
         return
     path = (library.root / name).resolve()
     await hass.async_add_executor_job(path.unlink)
-    connection.send_result(msg["id"])
+    library._cache.pop(name, None)  # noqa: SLF001
+    if used:
+        options = copy.deepcopy(dict(entry.options))
+        for pl_name in used:
+            pl = options.get(CONF_PLAYLISTS, {}).get(pl_name)
+            if not pl:
+                continue
+            pl[CONF_FILES] = [
+                raw_item
+                for raw_item in pl.get(CONF_FILES, [])
+                if normalize_playlist_item(raw_item)["file"] != name
+            ]
+        _save(hass, entry, options)
+    connection.send_result(msg["id"], {"removed_from": used})
 
 
 class UploadView(HomeAssistantView):
@@ -639,7 +777,7 @@ class DisplayStatusView(HomeAssistantView):
             return self.json_message("Invalid JSON body", 400)
         if not isinstance(data, dict):
             return self.json_message("Status body must be a JSON object", 400)
-        player.receive_status(data)
+        player.receive_status(data, via_http=True)
         return self.json({"ok": True, "commands": player.pop_commands()})
 
 

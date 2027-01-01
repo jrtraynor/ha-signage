@@ -46,11 +46,11 @@ class PcMediaPlayer(ScreenEntity, MediaPlayerEntity):
 
     @property
     def available(self) -> bool:
-        return self.player.online
+        return self.player.is_online
 
     @property
     def _status(self) -> dict:
-        return self.player.status if self.player.online else {}
+        return self.player.status if self.player.is_online else {}
 
     @property
     def state(self):
