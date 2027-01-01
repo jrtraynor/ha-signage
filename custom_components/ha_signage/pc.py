@@ -42,6 +42,7 @@ from .const import (
 from .media import MediaLibrary
 
 _LOGGER = logging.getLogger(__name__)
+HTTP_OFFLINE_SECONDS = 180  # HTTP-only displays marked offline after 3 min without polling
 
 
 class PcScreen:
@@ -64,10 +65,21 @@ class PcScreen:
         self.online = False
         self.status: dict = {}
         self.status_received: float | None = None
+        self.last_seen: float | None = None
+        self._via_http = False
         self._unsubs: list = []
         self._thumbs: dict[str, tuple[str, float]] = {}  # file: (signed url, when)
         self._pending_commands: list[str] = []
         self._mqtt_ready = False
+
+    @property
+    def is_online(self) -> bool:
+        """True if display is online (and for HTTP displays, checked in recently)."""
+        if not self.online:
+            return False
+        if self._via_http and self.last_seen is not None:
+            return (time.time() - self.last_seen) <= HTTP_OFFLINE_SECONDS
+        return True
 
     async def async_start(self) -> None:
         from homeassistant.components import mqtt
@@ -191,16 +203,23 @@ class PcScreen:
 
     def mark_http_seen(self) -> None:
         """Mark display as online when it polls over HTTP."""
-        if not self.online:
-            self.online = True
+        was_online = self.is_online
+        self._via_http = True
+        self.last_seen = time.time()
+        self.online = True
+        if not was_online:
             async_dispatcher_send(self.hass, signal_screen_update(self.screen_id))
 
     @callback
-    def receive_status(self, data: dict) -> None:
+    def receive_status(self, data: dict, *, via_http: bool = False) -> None:
         """Update display status (used by both MQTT and HTTP clients)."""
+        if via_http:
+            self._via_http = True
+        now = time.time()
         self.online = True
+        self.last_seen = now
         self.status = data
-        self.status_received = time.time()
+        self.status_received = now
         async_dispatcher_send(self.hass, signal_screen_update(self.screen_id))
         rel = self.status.get("file")
         if rel and not is_rtsp_url(rel) and rel not in self._thumbs:
@@ -214,11 +233,15 @@ class PcScreen:
             _LOGGER.warning("Bad status from %s: %s", self.screen_id, msg.payload)
             return
         if isinstance(data, dict):
-            self.receive_status(data)
+            self._via_http = False
+            self.receive_status(data, via_http=False)
 
     @callback
     def _availability_message(self, msg) -> None:
+        self._via_http = False
         self.online = msg.payload == "online"
+        if self.online:
+            self.last_seen = time.time()
         async_dispatcher_send(self.hass, signal_screen_update(self.screen_id))
 
     async def _async_thumb(self, rel: str) -> None:
