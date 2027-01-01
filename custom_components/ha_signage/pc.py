@@ -32,6 +32,7 @@ from .const import (
     PC_REPUBLISH_HOURS,
     PC_URL_DAYS,
     THUMB_URL,
+    playlist_items,
     signal_screen_update,
 )
 from .media import MediaLibrary
@@ -105,7 +106,8 @@ class PcScreen:
         from homeassistant.components import mqtt
 
         files = []
-        for rel in (self.playlist or {}).get(CONF_FILES, []):
+        for item in playlist_items(self.playlist):
+            rel = item["file"]
             info = await self.library.async_info(rel)  # also makes the thumbnail
             if info is None:
                 continue
@@ -114,7 +116,15 @@ class PcScreen:
                 self.hass, path, timedelta(days=PC_URL_DAYS), use_content_user=True
             )
             query = signed.split("?", 1)[1]
-            files.append({"name": rel, "version": info["sig"], "url": f"{quote(path)}?{query}"})
+            entry = {
+                "name": rel,
+                "version": info["sig"],
+                "url": f"{quote(path)}?{query}",
+                "kind": info["kind"],
+            }
+            if item["duration"] is not None:
+                entry["duration"] = item["duration"]
+            files.append(entry)
         payload = {
             "playlist": self.screen.get(CONF_PLAYLIST),
             "picture_seconds": self.picture_seconds(),

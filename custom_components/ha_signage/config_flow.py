@@ -46,6 +46,8 @@ from .const import (
     CONF_SHUFFLE,
     DEFAULT_PICTURE_SECONDS,
     DOMAIN,
+    playlist_file_names,
+    playlist_items,
 )
 
 CONF_DELETE = "delete"
@@ -241,8 +243,18 @@ class SignageOptionsFlow(OptionsFlow):
                     for screen in options[CONF_SCREENS].values():
                         if screen.get(CONF_PLAYLIST) == current:
                             screen[CONF_PLAYLIST] = name
+                existing_durations = {
+                    it["file"]: it["duration"]
+                    for it in playlist_items(playlists.get(current, {}))
+                }
+                saved_files = []
+                for rel in user_input.get(CONF_FILES, []):
+                    entry_dict: dict = {"file": rel}
+                    if existing_durations.get(rel) is not None:
+                        entry_dict["duration"] = existing_durations[rel]
+                    saved_files.append(entry_dict)
                 playlists[name] = {
-                    CONF_FILES: list(user_input.get(CONF_FILES, [])),
+                    CONF_FILES: saved_files,
                     CONF_PICTURE_SECONDS: int(user_input[CONF_PICTURE_SECONDS]),
                     CONF_SHUFFLE: bool(user_input[CONF_SHUFFLE]),
                 }
@@ -250,8 +262,9 @@ class SignageOptionsFlow(OptionsFlow):
 
         library = await async_get_library(self.hass)
         existing = playlists.get(current, {}) if current else {}
+        existing_files = playlist_file_names(existing)
         files = sorted(
-            set(await library.async_files()) | set(existing.get(CONF_FILES, [])),
+            set(await library.async_files()) | set(existing_files),
             key=str.lower,
         )
         schema = {
@@ -271,7 +284,7 @@ class SignageOptionsFlow(OptionsFlow):
         suggested = user_input or (
             {
                 CONF_NAME: current,
-                CONF_FILES: existing.get(CONF_FILES, []),
+                CONF_FILES: existing_files,
                 CONF_PICTURE_SECONDS: existing.get(
                     CONF_PICTURE_SECONDS, DEFAULT_PICTURE_SECONDS
                 ),
