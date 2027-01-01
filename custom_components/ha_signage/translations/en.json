@@ -31,7 +31,7 @@
           "edit_playlist": "Change or delete a playlist",
           "add_screen": "Add a Cast TV",
           "edit_screen": "Change or remove a screen",
-          "add_pc_screen": "Add a PC screen (signage agent)",
+          "add_pc_screen": "Add new Display",
           "default_schedule": "Default schedule"
         }
       },
@@ -134,8 +134,8 @@
         }
       },
       "pc_screen": {
-        "title": "PC screen",
-        "description": "A PC running the signage agent. It downloads the playlist's files from Home Assistant over MQTT and plays them itself. The screen ID must match SCREEN_ID in the agent's settings.",
+        "title": "Display",
+        "description": "A display running the signage agent. It downloads the playlist's files from Home Assistant over MQTT and plays them itself. The screen ID must match SCREEN_ID in the agent's settings.",
         "data": {
           "name": "Name",
           "screen_id": "Screen ID",
@@ -164,8 +164,8 @@
         }
       },
       "add_pc_screen": {
-        "title": "New PC screen",
-        "description": "A PC running the signage agent. It downloads the playlist's files from Home Assistant over MQTT and plays them itself. The screen ID must match SCREEN_ID in the agent's settings.",
+        "title": "Add new Display",
+        "description": "A display running the signage agent. It downloads the playlist's files from Home Assistant over MQTT and plays them itself. The screen ID must match SCREEN_ID in the agent's settings.",
         "data": {
           "name": "Name",
           "screen_id": "Screen ID",
