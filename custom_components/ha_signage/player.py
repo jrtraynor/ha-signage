@@ -22,6 +22,7 @@ from .const import (
     DEFAULT_PICTURE_SECONDS,
     DOMAIN,
     THUMB_URL,
+    playlist_items,
     signal_screen_update,
 )
 from .media import MediaLibrary
@@ -128,13 +129,15 @@ class ScreenPlayer:
 
     async def _run(self) -> None:
         while True:
-            files = list((self.playlist or {}).get(CONF_FILES, []))
+            items = playlist_items(self.playlist)
             if self.playlist is None or self.playlist.get(CONF_SHUFFLE, True):
-                random.shuffle(files)
+                random.shuffle(items)
             played = False
             i = 0
-            while i < len(files):
-                rel = files[i]
+            while i < len(items):
+                item = items[i]
+                rel = item["file"]
+                item_duration = item["duration"]
                 info = await self.library.async_info(rel)
                 if info is None:
                     i += 1
@@ -144,36 +147,66 @@ class ScreenPlayer:
                     i += 1
                     continue
                 played = True
-                seconds = await self._wait_seconds(info)
-                self.now_seconds = seconds
-                self._changed()
-                i = max(0, i + await self._wait(seconds))
+                if info["kind"] == "image":
+                    seconds = (
+                        float(item_duration)
+                        if item_duration is not None
+                        else float(self._picture_seconds())
+                    )
+                    self.now_seconds = seconds
+                    self._changed()
+                    _, step = await self._wait(seconds)
+                    i = max(0, i + step)
+                elif item_duration is None:
+                    seconds = await self._video_clip_seconds(info)
+                    self.now_seconds = seconds
+                    self._changed()
+                    _, step = await self._wait(seconds)
+                    i = max(0, i + step)
+                else:
+                    # Video with explicit duration: loop for that total time
+                    clip_seconds = await self._video_clip_seconds(info)
+                    remaining = float(item_duration)
+                    self.now_seconds = remaining
+                    self._changed()
+                    step = 1
+                    while remaining > 0:
+                        chunk = min(remaining, clip_seconds)
+                        timed_out, step = await self._wait(chunk)
+                        if not timed_out:
+                            break
+                        remaining -= chunk
+                        if remaining > 0.5:
+                            if not await self._play(rel, info, reset_started=False):
+                                break
+                    i = max(0, i + step)
             if not played:
                 self.now_showing = None
                 self._changed()
                 await asyncio.sleep(EMPTY_WAIT_SECONDS)
 
-    async def _wait(self, seconds: float) -> int:
-        """Wait while the file shows; paused waits stop the clock. Returns the step."""
+    async def _wait(self, seconds: float) -> tuple[bool, int]:
+        """Wait while the file shows; paused waits stop the clock.
+        Returns (timed_out, step)."""
         loop = asyncio.get_running_loop()
         remaining = seconds
         while True:
             self._wake.clear()
             if self._jump:
                 step, self._jump = self._jump, 0
-                return step
+                return False, step
             if remaining <= 0:
-                return 1
+                return True, 1
             started, was_paused = loop.time(), self.paused
             try:
                 async with asyncio.timeout(None if was_paused else remaining):
                     await self._wake.wait()
             except TimeoutError:
-                return 1
+                return True, 1
             if not was_paused:  # paused: the clock stands still
                 remaining -= loop.time() - started
 
-    async def _play(self, rel: str, info: dict) -> bool:
+    async def _play(self, rel: str, info: dict, *, reset_started: bool = True) -> bool:
         title = self.library.title(rel)
         metadata: dict = {"metadataType": 0, "title": title}
         thumb_url = None
@@ -207,14 +240,13 @@ class ScreenPlayer:
         self.now_file = rel
         self.now_kind = info["kind"]
         self.now_thumb_url = thumb_url
-        self.now_started = time.time()
-        self.now_seconds = None
+        if reset_started:
+            self.now_started = time.time()
+            self.now_seconds = None
         self._changed()
         return True
 
-    async def _wait_seconds(self, info: dict) -> float:
-        if info["kind"] == "image":
-            return self._picture_seconds()
+    async def _video_clip_seconds(self, info: dict) -> float:
         if info.get("duration"):
             return math.ceil(info["duration"]) + 1
         # no ffmpeg: ask the TV how long the video is

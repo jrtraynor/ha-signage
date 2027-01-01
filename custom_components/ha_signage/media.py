@@ -66,6 +66,61 @@ class MediaLibrary:
         """Pictures and videos in the media folder, as paths relative to it."""
         return await self.hass.async_add_executor_job(self._list_files)
 
+    def resolve_folder(self, folder: str = "") -> Path:
+        """Resolve a relative folder path safely inside self.root."""
+        root = self.root.resolve()
+        cleaned = folder.strip().strip("/")
+        target = (root / cleaned).resolve() if cleaned else root
+        if target != root and root not in target.parents:
+            raise ValueError(f"Invalid folder path: {folder!r}")
+        if not target.is_dir():
+            raise FileNotFoundError(f"Folder not found: {folder!r}")
+        return target
+
+    def _list_folder(self, folder: str = "") -> tuple[list[dict[str, str]], list[str]]:
+        root = self.root.resolve()
+        target = self.resolve_folder(folder)
+        folders: list[dict[str, str]] = []
+        files: list[str] = []
+        with os.scandir(target) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir():
+                        rel = Path(entry.path).resolve().relative_to(root).as_posix()
+                        folders.append({"name": entry.name, "path": rel})
+                    elif entry.is_file():
+                        if Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
+                            rel = Path(entry.path).resolve().relative_to(root).as_posix()
+                            files.append(rel)
+                except (OSError, ValueError):
+                    continue
+        folders.sort(key=lambda d: d["name"].lower())
+        files.sort(key=str.lower)
+        return folders, files
+
+    async def async_list_folder(self, folder: str = "") -> tuple[list[dict[str, str]], list[str]]:
+        """Immediate subfolders and media files in one folder (no recursive walk)."""
+        return await self.hass.async_add_executor_job(self._list_folder, folder)
+
+    def cached_info(self, rel: str) -> dict | None:
+        """Return cached media info without touching disk or running ffmpeg."""
+        return self._cache.get(rel)
+
+    async def async_file_exists(self, rel: str) -> bool:
+        """Check whether a single media file exists safely inside root."""
+        def _check() -> bool:
+            root = self.root.resolve()
+            target = (root / rel).resolve()
+            return (
+                root in target.parents
+                and target.is_file()
+                and target.suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+            )
+
+        return await self.hass.async_add_executor_job(_check)
+
     @staticmethod
     def kind(rel: str) -> str:
         """"video" or "image"."""

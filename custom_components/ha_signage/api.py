@@ -49,6 +49,9 @@ from .const import (
     KIND_PC,
     THUMB_URL,
     VIDEO_EXTENSIONS,
+    normalize_playlist_item,
+    playlist_file_names,
+    playlist_items,
 )
 
 UPLOAD_URL = "/api/ha_signage/upload"
@@ -89,6 +92,7 @@ def _save(hass: HomeAssistant, entry, options: dict) -> None:
 def async_register(hass: HomeAssistant) -> None:
     for command in (
         ws_state,
+        ws_browse,
         ws_save_playlist,
         ws_delete_playlist,
         ws_set_screen,
@@ -110,31 +114,31 @@ async def ws_state(hass, connection, msg):
 
     entry = _entry(hass)
     library = await async_get_library(hass)
-    rels = await library.async_files()
-    limit = asyncio.Semaphore(4)
-
-    async def describe(rel):
-        async with limit:
-            info = await library.async_info(rel)
-        return {
-            "name": rel,
-            "title": library.title(rel),
-            "kind": library.kind(rel),
-            "duration": info and info.get("duration"),
-            "thumb": _sign_thumb(hass, info),
-        }
-
-    files = await asyncio.gather(*(describe(rel) for rel in rels))
-    thumbs = {f["name"]: f["thumb"] for f in files}
-    playlists = [
-        {
-            "name": name,
-            "files": pl.get(CONF_FILES, []),
-            "picture_seconds": pl.get(CONF_PICTURE_SECONDS, DEFAULT_PICTURE_SECONDS),
-            "shuffle": pl.get(CONF_SHUFFLE, True),
-        }
-        for name, pl in sorted(entry.options.get(CONF_PLAYLISTS, {}).items(), key=lambda x: x[0].lower())
-    ]
+    playlists = []
+    for name, pl in sorted(entry.options.get(CONF_PLAYLISTS, {}).items(), key=lambda x: x[0].lower()):
+        items = []
+        for item in playlist_items(pl):
+            rel = item["file"]
+            cached = library.cached_info(rel)
+            items.append(
+                {
+                    "file": rel,
+                    "duration": item["duration"],
+                    "title": library.title(rel),
+                    "kind": library.kind(rel),
+                    "media_duration": cached.get("duration") if cached else None,
+                    "thumb": _sign_thumb(hass, cached),
+                }
+            )
+        playlists.append(
+            {
+                "name": name,
+                "files": [i["file"] for i in items],
+                "items": items,
+                "picture_seconds": pl.get(CONF_PICTURE_SECONDS, DEFAULT_PICTURE_SECONDS),
+                "shuffle": pl.get(CONF_SHUFFLE, True),
+            }
+        )
     screens = []
     for screen_id, player in entry.runtime_data.items():
         screen = player.screen
@@ -172,14 +176,18 @@ async def ws_state(hass, connection, msg):
                 now_file=player.now_file,
                 now_title=player.now_showing,
             )
-        item["now_thumb"] = thumbs.get(item["now_file"])
+        now_file = item["now_file"]
+        if now_file:
+            info = library.cached_info(now_file) or await library.async_info(now_file)
+            item["now_thumb"] = _sign_thumb(hass, info)
+        else:
+            item["now_thumb"] = None
         screens.append(item)
     screens.sort(key=lambda s: s["name"].lower())
     default = default_schedule(entry.options)
     connection.send_result(
         msg["id"],
         {
-            "files": files,
             "playlists": playlists,
             "screens": screens,
             "default_schedule": {
@@ -195,10 +203,61 @@ async def ws_state(hass, connection, msg):
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): "ha_signage/browse",
+        vol.Optional("path", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_browse(hass, connection, msg):
+    """List subfolders and scan media only in the requested folder."""
+    from . import async_get_library
+
+    library = await async_get_library(hass)
+    path = msg["path"].strip().strip("/")
+    try:
+        folders, rels = await library.async_list_folder(path)
+    except (ValueError, FileNotFoundError) as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    limit = asyncio.Semaphore(4)
+
+    async def describe(rel: str) -> dict:
+        async with limit:
+            info = await library.async_info(rel)
+        return {
+            "name": rel,
+            "title": library.title(rel),
+            "kind": library.kind(rel),
+            "duration": info and info.get("duration"),
+            "thumb": _sign_thumb(hass, info),
+        }
+
+    files = await asyncio.gather(*(describe(rel) for rel in rels))
+    connection.send_result(
+        msg["id"],
+        {"path": path, "folders": folders, "files": files},
+    )
+
+
+_PLAYLIST_ITEM = vol.Any(
+    vol.All(str, vol.Strip, vol.Length(min=1)),
+    vol.Schema(
+        {
+            vol.Required("file"): vol.All(str, vol.Strip, vol.Length(min=1)),
+            vol.Optional("duration", default=None): vol.Any(
+                None, vol.All(vol.Coerce(int), vol.Range(min=1, max=86400))
+            ),
+        }
+    ),
+)
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): "ha_signage/save_playlist",
         vol.Optional("old_name"): str,
         vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=60)),
-        vol.Required("files"): [str],
+        vol.Required("files"): [_PLAYLIST_ITEM],
         vol.Required("picture_seconds"): vol.All(vol.Coerce(int), vol.Range(min=1, max=86400)),
         vol.Required("shuffle"): bool,
     }
@@ -217,8 +276,17 @@ def ws_save_playlist(hass, connection, msg):
         for screen in options.get(CONF_SCREENS, {}).values():
             if screen.get(CONF_PLAYLIST) == old:
                 screen[CONF_PLAYLIST] = name
+    stored_files = []
+    for raw in msg["files"]:
+        item = normalize_playlist_item(raw)
+        if not item["file"]:
+            continue
+        entry_dict: dict = {"file": item["file"]}
+        if item["duration"] is not None:
+            entry_dict["duration"] = item["duration"]
+        stored_files.append(entry_dict)
     playlists[name] = {
-        CONF_FILES: msg["files"],
+        CONF_FILES: stored_files,
         CONF_PICTURE_SECONDS: msg["picture_seconds"],
         CONF_SHUFFLE: msg["shuffle"],
     }
@@ -308,22 +376,22 @@ async def ws_delete_file(hass, connection, msg):
     used = [
         pl_name
         for pl_name, pl in entry.options.get(CONF_PLAYLISTS, {}).items()
-        if name in pl.get(CONF_FILES, [])
+        if name in playlist_file_names(pl)
     ]
     if used:
         connection.send_error(msg["id"], "in_use", "Used by playlist " + ", ".join(used))
         return
     library = await async_get_library(hass)
-    path = (library.root / name).resolve()
-    if library.root.resolve() not in path.parents or name not in await library.async_files():
+    if not await library.async_file_exists(name):
         connection.send_error(msg["id"], "not_found", "No such file")
         return
+    path = (library.root / name).resolve()
     await hass.async_add_executor_job(path.unlink)
     connection.send_result(msg["id"])
 
 
 class UploadView(HomeAssistantView):
-    """Upload pictures and videos into the media folder (top level)."""
+    """Upload pictures and videos into the media folder (or a subfolder)."""
 
     url = UPLOAD_URL
     name = f"api:{DOMAIN}:upload"
@@ -338,6 +406,11 @@ class UploadView(HomeAssistantView):
         hass = self.hass
         request._client_max_size = MAX_UPLOAD  # noqa: SLF001
         library = await async_get_library(hass)
+        folder = request.query.get("folder", "").strip().strip("/")
+        try:
+            target_dir = await hass.async_add_executor_job(library.resolve_folder, folder)
+        except (ValueError, FileNotFoundError) as err:
+            return self.json_message(str(err), 400)
         reader = await request.multipart()
         saved = []
         while (field := await reader.next()) is not None:
@@ -347,7 +420,7 @@ class UploadView(HomeAssistantView):
             name = re.sub(r"[\x00-\x1f/\\\\]", "", name).strip()
             if not name or name.startswith(".") or Path(name).suffix.lower() not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
                 return self.json_message(f"Not a picture or video: {field.filename}", 400)
-            target = library.root / name
+            target = target_dir / name
             if await hass.async_add_executor_job(target.exists):
                 return self.json_message(f"There is already a file called {name}", 409)
             part = target.with_name(f".{name}.part")
@@ -358,7 +431,7 @@ class UploadView(HomeAssistantView):
             finally:
                 await hass.async_add_executor_job(handle.close)
             await hass.async_add_executor_job(part.replace, target)
-            saved.append(name)
+            saved.append(f"{folder}/{name}" if folder else name)
         return self.json({"saved": saved})
 
 

@@ -96,6 +96,31 @@ input[type=time] { font:inherit; font-size:15px; color:var(--primary-text-color)
   border:none; border-bottom:1px solid var(--divider-color); border-radius:4px 4px 0 0; padding:8px 10px; color-scheme:light dark; }
 .media .tile .meta { font-size:12px; color:var(--secondary-text-color); padding:0 8px 8px; display:flex; justify-content:space-between; align-items:center; gap:4px; }
 .media .tile .meta button { background:none; border:none; color:var(--error-color, #db4437); cursor:pointer; padding:2px; line-height:0; }
+.breadcrumbs { display:flex; align-items:center; gap:4px; flex-wrap:wrap; padding:8px 0; margin-bottom:8px; font-size:14px; }
+.breadcrumbs .crumb { background:none; border:none; color:var(--primary-color); font:inherit; cursor:pointer; padding:4px 8px; border-radius:6px;
+  display:inline-flex; align-items:center; gap:4px; }
+.breadcrumbs .crumb:hover { background:var(--secondary-background-color); }
+.breadcrumbs .crumb.current { color:var(--primary-text-color); font-weight:500; cursor:default; }
+.breadcrumbs .crumb.current:hover { background:none; }
+.breadcrumbs .sep { color:var(--secondary-text-color); }
+.breadcrumbs .spacer { flex:1; }
+.tile.folder { cursor:pointer; }
+.tile.folder .thumb { background:var(--secondary-background-color); color:var(--primary-color); }
+.tile.folder .thumb ha-icon { --mdc-icon-size:48px; }
+.pl-section { border-top:1px solid var(--divider-color); padding:14px 16px; }
+.pl-section-head { display:flex; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
+.pl-section-head .title { font-size:14px; font-weight:500; flex:1; }
+.pl-items { display:flex; flex-direction:column; gap:8px; }
+.pl-item { display:flex; align-items:center; gap:12px; padding:8px 10px; border-radius:8px; background:var(--secondary-background-color); flex-wrap:wrap; }
+.pl-item .mini-thumb { width:64px; aspect-ratio:16/9; border-radius:4px; overflow:hidden; background:#000; display:flex; align-items:center; justify-content:center; color:#888; flex-shrink:0; }
+.pl-item .mini-thumb img { width:100%; height:100%; object-fit:contain; }
+.pl-item .info { flex:1; min-width:140px; overflow:hidden; }
+.pl-item .info .ititle { font-size:14px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pl-item .info .ipath { font-size:12px; color:var(--secondary-text-color); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pl-item .dur-field { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--secondary-text-color); }
+.pl-item .dur-field input { width:115px; padding:6px 8px; font-size:13px; background:var(--card-background-color); }
+.pl-item .rm { background:none; border:none; color:var(--secondary-text-color); cursor:pointer; padding:4px; line-height:0; border-radius:50%; }
+.pl-item .rm:hover { color:var(--error-color, #db4437); }
 `;
 
 class SignagePanel extends HTMLElement {
@@ -107,6 +132,11 @@ class SignagePanel extends HTMLElement {
     this._selected = null; // playlist being edited (name, or "" for a new one)
     this._draft = null;
     this._busy = false;
+    this._mediaPath = "";
+    this._playlistPath = "";
+    this._folderCache = new Map(); // path -> { path, folders, files }
+    this._loadingFolder = null;
+    this._fileMeta = new Map(); // rel -> { name, title, kind, duration, thumb }
     this._beforeUnload = (e) => { if (this._dirty()) { e.preventDefault(); e.returnValue = ""; } };
     this._keydown = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "s" && this._tab === "playlists" && this._draft) {
@@ -171,11 +201,70 @@ class SignagePanel extends HTMLElement {
       if (!background) this._content.innerHTML = `<div class="empty">${esc(err.message || err)}</div>`;
       return;
     }
+    // seed cached metadata from playlist items without scanning disk
+    for (const pl of this._data.playlists || []) {
+      for (const it of pl.items || []) {
+        const prev = this._fileMeta.get(it.file) || {};
+        this._fileMeta.set(it.file, {
+          name: it.file,
+          title: it.title ?? prev.title ?? it.file.split("/").pop(),
+          kind: it.kind ?? prev.kind ?? "image",
+          duration: it.media_duration ?? prev.duration ?? null,
+          thumb: it.thumb ?? prev.thumb ?? null,
+        });
+      }
+    }
     // keep a playlist being edited; otherwise show the first one
     if (this._selected === null && this._data.playlists.length) this._selectPlaylist(this._data.playlists[0].name);
     // don't redraw under the user's edits
     if (background && (this._tab === "playlists" || (this._tab === "screens" && this._editing))) return;
     this._render();
+  }
+
+  async _browse(path, force = false) {
+    const clean = String(path || "").replace(/^\/+|\/+$/g, "");
+    if (!force && this._folderCache.has(clean)) return this._folderCache.get(clean);
+    if (this._loadingFolder === clean) return null;
+    this._loadingFolder = clean;
+    this._render();
+    try {
+      const res = await this._hass.callWS({ type: "ha_signage/browse", path: clean });
+      this._folderCache.set(clean, res);
+      for (const f of res.files || []) this._fileMeta.set(f.name, f);
+      return res;
+    } catch (err) {
+      this._toast(err.message || String(err));
+      // fall back to root if a subfolder was deleted
+      if (clean) {
+        if (this._tab === "media" && this._mediaPath === clean) this._mediaPath = "";
+        if (this._tab === "playlists" && this._playlistPath === clean) this._playlistPath = "";
+      }
+      return null;
+    } finally {
+      if (this._loadingFolder === clean) this._loadingFolder = null;
+      this._render();
+    }
+  }
+
+  _breadcrumbsHtml(path) {
+    const parts = path ? path.split("/").filter(Boolean) : [];
+    const crumbs = [`<button class="crumb ${parts.length ? "" : "current"}" data-path=""><ha-icon icon="mdi:folder-home-outline" style="--mdc-icon-size:18px"></ha-icon> Media</button>`];
+    let acc = "";
+    parts.forEach((part, idx) => {
+      acc = acc ? `${acc}/${part}` : part;
+      const isLast = idx === parts.length - 1;
+      crumbs.push(`<span class="sep">/</span><button class="crumb ${isLast ? "current" : ""}" data-path="${esc(acc)}">${esc(part)}</button>`);
+    });
+    return `<div class="breadcrumbs">${crumbs.join("")}<span class="spacer"></span>
+      <button class="crumb refresh-folder" title="Rescan this folder"><ha-icon icon="mdi:refresh" style="--mdc-icon-size:18px"></ha-icon></button></div>`;
+  }
+
+  _bindBreadcrumbs(root, currentPath, onNavigate) {
+    root.querySelectorAll(".breadcrumbs .crumb[data-path]").forEach((b) =>
+      b.addEventListener("click", () => {
+        if (b.dataset.path !== currentPath) onNavigate(b.dataset.path, false);
+      }));
+    root.querySelector(".refresh-folder")?.addEventListener("click", () => onNavigate(currentPath, true));
   }
 
   _renderShell() {
@@ -414,14 +503,20 @@ class SignagePanel extends HTMLElement {
   _selectPlaylist(name) {
     this._selected = name;
     const pl = this._data.playlists.find((p) => p.name === name);
+    const items = new Map();
+    if (pl) {
+      for (const it of pl.items || []) {
+        items.set(it.file, it.duration ?? null);
+      }
+    }
     this._draft = pl
-      ? { old_name: pl.name, name: pl.name, files: new Set(pl.files), picture_seconds: pl.picture_seconds, shuffle: pl.shuffle }
-      : { old_name: null, name: "", files: new Set(), picture_seconds: 150, shuffle: true };
+      ? { old_name: pl.name, name: pl.name, items, picture_seconds: pl.picture_seconds, shuffle: pl.shuffle }
+      : { old_name: null, name: "", items: new Map(), picture_seconds: 150, shuffle: true };
     this._draft.base = this._draftKey(this._draft);
   }
 
   _draftKey(d) {
-    return JSON.stringify([d.name.trim(), [...d.files].sort(), Number(d.picture_seconds), !!d.shuffle]);
+    return JSON.stringify([d.name.trim(), [...d.items.entries()], Number(d.picture_seconds), !!d.shuffle]);
   }
 
   // true when the playlist editor has changes that aren't saved yet
@@ -429,17 +524,28 @@ class SignagePanel extends HTMLElement {
     return !!this._draft && this._draftKey(this._draft) !== this._draft.base;
   }
 
+  _itemMeta(rel) {
+    const m = this._fileMeta.get(rel);
+    if (m) return m;
+    const ext = (rel.split(".").pop() || "").toLowerCase();
+    const isVid = ["mp4", "m4v", "mov", "mkv", "webm", "avi"].includes(ext);
+    const base = rel.split("/").pop() || rel;
+    return { name: rel, title: base.replace(/\.[^.]+$/, ""), kind: isVid ? "video" : "image", duration: null, thumb: null };
+  }
+
   // "12 files · about 34 min a loop · on ONE TV, TWO TV"
   _playlistSummary(d) {
-    const { files, screens } = this._data;
+    const { screens } = this._data;
     const users = d.old_name ? screens.filter((s) => s.playlist === d.old_name).map((s) => s.name) : [];
     let secs = 0;
-    for (const f of files) {
-      if (!d.files.has(f.name)) continue;
-      secs += f.kind === "video" ? f.duration || 0 : Number(d.picture_seconds) || 0;
+    for (const [rel, customDur] of d.items.entries()) {
+      const m = this._itemMeta(rel);
+      if (customDur != null && customDur > 0) secs += Number(customDur);
+      else if (m.kind === "video") secs += m.duration || 0;
+      else secs += Number(d.picture_seconds) || 0;
     }
     const loop = secs >= 60 ? ` · about ${Math.round(secs / 60)} min a loop` : secs ? ` · ${Math.round(secs)} s a loop` : "";
-    return `${d.files.size} file${d.files.size === 1 ? "" : "s"}${loop}${users.length ? ` · on ${users.map(esc).join(", ")}` : ""}`;
+    return `${d.items.size} file${d.items.size === 1 ? "" : "s"}${loop}${users.length ? ` · on ${users.map(esc).join(", ")}` : ""}`;
   }
 
   // refresh the bar at the top of the editor without redrawing the thumbnails
@@ -453,11 +559,58 @@ class SignagePanel extends HTMLElement {
     bar.querySelector(".save").disabled = !!d.old_name && !dirty;
   }
 
+  _renderSelectedItems(d) {
+    const entries = [...d.items.entries()];
+    if (!entries.length) {
+      return `<div class="secondary" style="font-size:13px">No files selected yet. Browse folders below and tap files to add them.</div>`;
+    }
+    return `<div class="pl-items">${entries.map(([rel, customDur]) => {
+      const m = this._itemMeta(rel);
+      const isVid = m.kind === "video";
+      const folder = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+      const sub = [isVid ? `Video${m.duration ? ` · ${fmtTime(m.duration)}` : ""}` : "Image", folder].filter(Boolean).join(" · ");
+      return `<div class="pl-item" data-file="${esc(rel)}">
+        <div class="mini-thumb">${m.thumb ? `<img src="${esc(m.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${isVid ? "mdi:movie-outline" : "mdi:file-image"}"></ha-icon>`}</div>
+        <div class="info">
+          <div class="ititle" title="${esc(rel)}">${esc(m.title)}</div>
+          <div class="ipath">${esc(sub)}</div>
+        </div>
+        <label class="dur-field" title="${isVid ? "Leave empty to play once; set seconds to loop this video for that duration" : "Display duration in seconds for this image; leave empty to use the playlist default"}">
+          ${isVid ? "Loop (s)" : "Duration (s)"}
+          <input class="item-dur" type="number" min="1" max="86400" value="${customDur ?? ""}"
+            placeholder="${isVid ? "Play once" : `Default (${d.picture_seconds})`}">
+        </label>
+        <button class="rm" title="Remove from playlist"><ha-icon icon="mdi:close" style="--mdc-icon-size:18px"></ha-icon></button>
+      </div>`;
+    }).join("")}</div>`;
+  }
+
+  _bindSelectedItems(root, d, onRemoved) {
+    root.querySelectorAll(".pl-item").forEach((row) => {
+      const rel = row.dataset.file;
+      row.querySelector(".item-dur").addEventListener("input", (e) => {
+        const raw = e.target.value.trim();
+        d.items.set(rel, raw === "" ? null : Number(raw));
+        this._updateEditbar();
+      });
+      row.querySelector(".rm").addEventListener("click", () => {
+        d.items.delete(rel);
+        onRemoved(rel);
+      });
+    });
+  }
+
   _renderPlaylists() {
-    const { playlists, files } = this._data;
+    const { playlists } = this._data;
     const d = this._draft || (this._selectPlaylist(""), this._draft);
-    const known = new Set(files.map((f) => f.name));
-    const missing = [...d.files].filter((f) => !known.has(f));
+    const folder = this._folderCache.get(this._playlistPath);
+    if (!folder && this._loadingFolder !== this._playlistPath) {
+      this._browse(this._playlistPath);
+    }
+    const folders = folder ? folder.folders : [];
+    const files = folder ? folder.files : [];
+    const loading = !folder && this._loadingFolder === this._playlistPath;
+
     this._content.innerHTML = `
       <div class="chips">
         ${playlists.map((p) => `<button class="pchip ${p.name === d.old_name ? "active" : ""}" data-name="${esc(p.name)}">${esc(p.name)}</button>`).join("")}
@@ -473,40 +626,77 @@ class SignagePanel extends HTMLElement {
         </div>
         <div class="fields">
           <label class="field name">Name<input type="text" class="pname" value="${esc(d.name)}" placeholder="For example Kitchen"></label>
-          <label class="field secs" title="How long each picture stays up">Display time (s)<input type="number" class="psecs" min="1" value="${d.picture_seconds}"></label>
+          <label class="field secs" title="Default time each image stays up when it has no custom duration">Default image time (s)<input type="number" class="psecs" min="1" value="${d.picture_seconds}"></label>
           <div class="toggle"><span class="shuffle-slot"></span>Random order</div>
-          <div class="secondary hint">Display time is for pictures: videos always play to the end.</div>
+          <div class="secondary hint">Each image can override the default time below. Videos play once unless given a loop duration.</div>
         </div>
-        ${files.length ? `<div class="pick"><span class="secondary">Tap a picture or video to add it or take it out.</span>
-          <button class="btn text all">Select all</button><button class="btn text none">Clear</button></div>` : ""}
-        <div class="files">${files.length ? files.map((f) => `
-          <div class="tile ${d.files.has(f.name) ? "selected" : "off"}" data-name="${esc(f.name)}" title="${esc(f.name)}">
-            <div class="thumb">${f.thumb ? `<img src="${esc(f.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="mdi:file-image"></ha-icon>`}
-              ${f.kind === "video" ? `<span class="badge">▶ ${fmtTime(f.duration)}</span>` : ""}</div>
-            <span class="check"><ha-icon icon="mdi:check-circle"></ha-icon></span>
-            <div class="label">${esc(f.title)}</div>
-          </div>`).join("") : `<div class="empty">No pictures or videos yet: add some in the Media tab.</div>`}
+        <div class="pl-section selected-section">
+          <div class="pl-section-head">
+            <span class="title">Playlist items (${d.items.size})</span>
+            ${d.items.size ? `<button class="btn text clear-all">Clear all</button>` : ""}
+          </div>
+          <div class="selected-wrap">${this._renderSelectedItems(d)}</div>
         </div>
-        ${missing.length ? `<div class="secondary" style="padding:0 16px 12px">Missing from the media folder (skipped): ${missing.map(esc).join(", ")}</div>` : ""}
+        <div class="pl-section browse-section">
+          <div class="pl-section-head">
+            <span class="title">Browse media</span>
+            ${files.length ? `<button class="btn text folder-all">Select folder</button><button class="btn text folder-none">Deselect folder</button>` : ""}
+          </div>
+          ${this._breadcrumbsHtml(this._playlistPath)}
+          ${loading ? `<div class="empty">Scanning folder…</div>` : (!folders.length && !files.length
+            ? `<div class="empty">This folder has no subfolders or media files.</div>`
+            : `<div class="files" style="padding:0">${folders.map((dir) => `
+              <div class="tile folder" data-folder="${esc(dir.path)}" title="${esc(dir.path)}">
+                <div class="thumb"><ha-icon icon="mdi:folder"></ha-icon></div>
+                <div class="label">${esc(dir.name)}</div>
+              </div>`).join("")}${files.map((f) => `
+              <div class="tile file ${d.items.has(f.name) ? "selected" : "off"}" data-name="${esc(f.name)}" title="${esc(f.name)}">
+                <div class="thumb">${f.thumb ? `<img src="${esc(f.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${f.kind === "video" ? "mdi:movie-outline" : "mdi:file-image"}"></ha-icon>`}
+                  ${f.kind === "video" ? `<span class="badge">▶ ${fmtTime(f.duration)}</span>` : ""}</div>
+                <span class="check"><ha-icon icon="mdi:check-circle"></ha-icon></span>
+                <div class="label">${esc(f.title)}</div>
+              </div>`).join("")}</div>`)}
+        </div>
       </div>`;
     const c = this._content;
-    // the bar sticks under the page header, which is taller when the tabs wrap
     const header = this.shadowRoot.querySelector(".header");
     this.style.setProperty("--sticky-top", `${header ? header.offsetHeight : 0}px`);
     const bar = c.querySelector(".editbar");
-    const tiles = c.querySelectorAll(".tile");
+    const fileTiles = c.querySelectorAll(".tile.file");
     const paint = (t) => {
-      const on = d.files.has(t.dataset.name);
+      const on = d.items.has(t.dataset.name);
       t.classList.toggle("selected", on);
       t.classList.toggle("off", !on);
       t.querySelector(".check").hidden = !on;
     };
-    tiles.forEach(paint);
+    fileTiles.forEach(paint);
     this._updateEditbar();
     if (this._stuck) this._stuck.disconnect();
     this._stuck = new IntersectionObserver(([e]) => bar.classList.toggle("stuck", e.intersectionRatio < 1),
       { rootMargin: `-${header ? header.offsetHeight + 1 : 1}px 0px 0px 0px`, threshold: [1] });
     this._stuck.observe(bar);
+
+    const refreshSelectedUI = () => {
+      const sec = c.querySelector(".selected-section");
+      sec.querySelector(".title").textContent = `Playlist items (${d.items.size})`;
+      const clearBtn = sec.querySelector(".clear-all");
+      if (d.items.size && !clearBtn) {
+        const b = document.createElement("button");
+        b.className = "btn text clear-all";
+        b.textContent = "Clear all";
+        b.addEventListener("click", () => { d.items.clear(); fileTiles.forEach(paint); refreshSelectedUI(); });
+        sec.querySelector(".pl-section-head").appendChild(b);
+      } else if (!d.items.size && clearBtn) {
+        clearBtn.remove();
+      }
+      const wrap = sec.querySelector(".selected-wrap");
+      wrap.innerHTML = this._renderSelectedItems(d);
+      this._bindSelectedItems(wrap, d, () => { fileTiles.forEach(paint); refreshSelectedUI(); });
+      this._updateEditbar();
+    };
+
+    this._bindSelectedItems(c.querySelector(".selected-wrap"), d, () => { fileTiles.forEach(paint); refreshSelectedUI(); });
+    c.querySelector(".clear-all")?.addEventListener("click", () => { d.items.clear(); fileTiles.forEach(paint); refreshSelectedUI(); });
 
     c.querySelectorAll(".pchip").forEach((b) => b.addEventListener("click", () => {
       if (b.dataset.name === (d.old_name ?? "")) return;
@@ -515,15 +705,41 @@ class SignagePanel extends HTMLElement {
       this._renderPlaylists();
     }));
     c.querySelector(".pname").addEventListener("input", (e) => { d.name = e.target.value; this._updateEditbar(); });
-    c.querySelector(".psecs").addEventListener("input", (e) => { d.picture_seconds = Number(e.target.value); this._updateEditbar(); });
-    c.querySelector(".shuffle-slot").replaceWith(this._switch(d.shuffle, (on) => { d.shuffle = on; this._updateEditbar(); }));
-    tiles.forEach((t) => t.addEventListener("click", () => {
-      d.files.has(t.dataset.name) ? d.files.delete(t.dataset.name) : d.files.add(t.dataset.name);
-      paint(t);
+    c.querySelector(".psecs").addEventListener("input", (e) => {
+      d.picture_seconds = Number(e.target.value);
+      c.querySelectorAll(".pl-item").forEach((row) => {
+        const m = this._itemMeta(row.dataset.file);
+        if (m.kind !== "video") row.querySelector(".item-dur").placeholder = `Default (${d.picture_seconds || ""})`;
+      });
       this._updateEditbar();
+    });
+    c.querySelector(".shuffle-slot").replaceWith(this._switch(d.shuffle, (on) => { d.shuffle = on; this._updateEditbar(); }));
+
+    this._bindBreadcrumbs(c, this._playlistPath, (nextPath, force) => {
+      this._playlistPath = nextPath;
+      this._browse(nextPath, force);
+    });
+    c.querySelectorAll(".tile.folder").forEach((t) => t.addEventListener("click", () => {
+      this._playlistPath = t.dataset.folder;
+      this._browse(this._playlistPath);
     }));
-    c.querySelector(".all")?.addEventListener("click", () => { files.forEach((f) => d.files.add(f.name)); tiles.forEach(paint); this._updateEditbar(); });
-    c.querySelector(".none")?.addEventListener("click", () => { d.files.clear(); tiles.forEach(paint); this._updateEditbar(); });
+    fileTiles.forEach((t) => t.addEventListener("click", () => {
+      const name = t.dataset.name;
+      if (d.items.has(name)) d.items.delete(name);
+      else d.items.set(name, null);
+      paint(t);
+      refreshSelectedUI();
+    }));
+    c.querySelector(".folder-all")?.addEventListener("click", () => {
+      files.forEach((f) => { if (!d.items.has(f.name)) d.items.set(f.name, null); });
+      fileTiles.forEach(paint);
+      refreshSelectedUI();
+    });
+    c.querySelector(".folder-none")?.addEventListener("click", () => {
+      files.forEach((f) => d.items.delete(f.name));
+      fileTiles.forEach(paint);
+      refreshSelectedUI();
+    });
     c.querySelector(".save").addEventListener("click", () => this._savePlaylist());
     c.querySelector(".delete")?.addEventListener("click", async () => {
       if (!confirm(`Delete the playlist ${d.old_name}?`)) return;
@@ -537,13 +753,20 @@ class SignagePanel extends HTMLElement {
     const d = this._draft;
     if (this._saving || (d.old_name && !this._dirty())) return;
     if (!d.name.trim()) return this._toast("Give the playlist a name");
-    if (!(d.picture_seconds >= 1)) return this._toast("Display time needs at least 1 second");
-    const { files } = this._data;
-    const known = new Set(files.map((f) => f.name));
+    if (!(d.picture_seconds >= 1)) return this._toast("Default image time needs at least 1 second");
+    const payloadFiles = [];
+    for (const [file, dur] of d.items.entries()) {
+      if (dur != null) {
+        if (!(dur >= 1) || dur > 86400) return this._toast(`Duration for ${file} must be between 1 and 86400 seconds`);
+        payloadFiles.push({ file, duration: Math.round(dur) });
+      } else {
+        payloadFiles.push({ file, duration: null });
+      }
+    }
     this._saving = true;
     const ok = await this._call({
       type: "ha_signage/save_playlist", ...(d.old_name ? { old_name: d.old_name } : {}),
-      name: d.name.trim(), files: files.map((f) => f.name).filter((n) => d.files.has(n)).concat([...d.files].filter((n) => !known.has(n))),
+      name: d.name.trim(), files: payloadFiles,
       picture_seconds: Math.round(d.picture_seconds), shuffle: d.shuffle,
     }, `Playlist ${d.name.trim()} saved`);
     this._saving = false;
@@ -559,34 +782,66 @@ class SignagePanel extends HTMLElement {
   // ------------------------------------------------------------ media
 
   _renderMedia() {
-    const { files, playlists } = this._data;
-    const usedBy = (name) => playlists.filter((p) => p.files.includes(name)).map((p) => p.name);
+    const { playlists } = this._data;
+    const folder = this._folderCache.get(this._mediaPath);
+    if (!folder && this._loadingFolder !== this._mediaPath) {
+      this._browse(this._mediaPath);
+    }
+    const folders = folder ? folder.folders : [];
+    const files = folder ? folder.files : [];
+    const loading = !folder && this._loadingFolder === this._mediaPath;
+    const usedBy = (name) => playlists.filter((p) => (p.files || []).includes(name)).map((p) => p.name);
+    const counts = folder
+      ? `${folders.length ? `${folders.length} folder${folders.length === 1 ? "" : "s"}, ` : ""}${files.length} file${files.length === 1 ? "" : "s"}`
+      : "Scanning folder…";
+
     this._content.innerHTML = `
       <div class="uploadbar">
-        <button class="btn upload" ${this._busy ? "disabled" : ""}><ha-icon icon="mdi:upload" style="--mdc-icon-size:18px"></ha-icon> Upload pictures or videos</button>
-        <span class="secondary status">${this._busy ? esc(this._busy) : `${files.length} files · or drop them here · then add them to a playlist`}</span>
+        <button class="btn upload" ${this._busy ? "disabled" : ""}><ha-icon icon="mdi:upload" style="--mdc-icon-size:18px"></ha-icon> Upload${this._mediaPath ? " here" : " pictures or videos"}</button>
+        <span class="secondary status">${this._busy ? esc(this._busy) : `${counts} · or drop files here`}</span>
         <input type="file" multiple accept="image/*,video/*" hidden>
         ${this._busy && this._progress != null ? `<div class="progress"><div style="width:${this._progress}%"></div></div>` : ""}
       </div>
-      <div class="files media" style="padding:0">${files.map((f) => {
-        const used = usedBy(f.name);
-        return `<div class="tile" title="${esc(f.name)}">
-          <div class="thumb">${f.thumb ? `<img src="${esc(f.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="mdi:file-image"></ha-icon>`}
-            ${f.kind === "video" ? `<span class="badge">▶ ${fmtTime(f.duration)}</span>` : ""}</div>
-          <div class="label">${esc(f.title)}</div>
-          <div class="meta"><span>${used.length ? esc(used.join(", ")) : "Not in a playlist"}</span>
-            ${used.length ? "" : `<button class="del" data-name="${esc(f.name)}" title="Delete this file"><ha-icon icon="mdi:delete-outline" style="--mdc-icon-size:18px"></ha-icon></button>`}</div>
-        </div>`; }).join("")}</div>`;
+      ${this._breadcrumbsHtml(this._mediaPath)}
+      ${loading ? `<div class="empty">Scanning folder…</div>` : (!folders.length && !files.length
+        ? `<div class="empty">This folder is empty. Upload pictures or videos here.</div>`
+        : `<div class="files media" style="padding:0">${folders.map((dir) => `
+          <div class="tile folder" data-folder="${esc(dir.path)}" title="${esc(dir.path)}">
+            <div class="thumb"><ha-icon icon="mdi:folder"></ha-icon></div>
+            <div class="label">${esc(dir.name)}</div>
+          </div>`).join("")}${files.map((f) => {
+          const used = usedBy(f.name);
+          return `<div class="tile" title="${esc(f.name)}">
+            <div class="thumb">${f.thumb ? `<img src="${esc(f.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${f.kind === "video" ? "mdi:movie-outline" : "mdi:file-image"}"></ha-icon>`}
+              ${f.kind === "video" ? `<span class="badge">▶ ${fmtTime(f.duration)}</span>` : ""}</div>
+            <div class="label">${esc(f.title)}</div>
+            <div class="meta"><span>${used.length ? esc(used.join(", ")) : "Not in a playlist"}</span>
+              ${used.length ? "" : `<button class="del" data-name="${esc(f.name)}" title="Delete this file"><ha-icon icon="mdi:delete-outline" style="--mdc-icon-size:18px"></ha-icon></button>`}</div>
+          </div>`; }).join("")}</div>`)}`;
+
+    this._bindBreadcrumbs(this._content, this._mediaPath, (nextPath, force) => {
+      this._mediaPath = nextPath;
+      this._browse(nextPath, force);
+    });
+    this._content.querySelectorAll(".tile.folder").forEach((t) => t.addEventListener("click", () => {
+      this._mediaPath = t.dataset.folder;
+      this._browse(this._mediaPath);
+    }));
     const input = this._content.querySelector("input[type=file]");
     this._content.querySelector(".upload").addEventListener("click", () => input.click());
     input.addEventListener("change", () => this._upload([...input.files]));
     this._content.querySelectorAll(".del").forEach((b) => b.addEventListener("click", async () => {
       if (!confirm(`Delete ${b.dataset.name} from the media folder?`)) return;
-      await this._call({ type: "ha_signage/delete_file", name: b.dataset.name }, `${b.dataset.name} deleted`);
+      const ok = await this._call({ type: "ha_signage/delete_file", name: b.dataset.name }, `${b.dataset.name} deleted`);
+      if (ok) {
+        this._folderCache.delete(this._mediaPath);
+        await this._browse(this._mediaPath, true);
+      }
     }));
   }
 
   async _upload(list) {
+    const targetFolder = this._mediaPath;
     let done = 0;
     for (const [index, file] of list.entries()) {
       const label = `Uploading ${file.name}${list.length > 1 ? ` (${index + 1} of ${list.length})` : ""}`;
@@ -594,7 +849,7 @@ class SignagePanel extends HTMLElement {
       this._progress = 0;
       this._renderMedia();
       try {
-        const { status, body } = await this._send(file, (loaded, total) => {
+        const { status, body } = await this._send(file, targetFolder, (loaded, total) => {
           this._progress = Math.round((loaded / total) * 100);
           this._busy = loaded < total
             ? `${label}: ${this._progress}% · ${fmtSize(loaded)} of ${fmtSize(total)}`
@@ -613,18 +868,20 @@ class SignagePanel extends HTMLElement {
     this._busy = false;
     this._progress = null;
     if (done) this._toast(`${done} file${done === 1 ? "" : "s"} uploaded`);
-    await this._refresh();
+    this._folderCache.delete(targetFolder);
+    await this._browse(targetFolder, true);
   }
 
   // XMLHttpRequest, not fetch: fetch can't report upload progress.
-  async _send(file, onProgress) {
+  async _send(file, folder, onProgress) {
     const auth = this._hass.auth;
     if (auth.expired) await auth.refreshAccessToken();
     const form = new FormData();
     form.append("file", file);
+    const url = folder ? `/api/ha_signage/upload?folder=${encodeURIComponent(folder)}` : "/api/ha_signage/upload";
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", "/api/ha_signage/upload");
+      xhr.open("POST", url);
       xhr.setRequestHeader("Authorization", `Bearer ${auth.data.access_token}`);
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); };
       xhr.onload = () => {

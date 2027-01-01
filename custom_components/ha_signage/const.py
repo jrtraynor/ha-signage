@@ -41,3 +41,34 @@ THUMB_URL = "/api/ha_signage/thumb/{key}"
 def signal_screen_update(screen_id: str) -> str:
     """Dispatcher signal sent when a screen starts, stops or shows a new file."""
     return f"{DOMAIN}_update_{screen_id}"
+
+
+def normalize_playlist_item(entry: str | dict) -> dict[str, str | int | None]:
+    """Normalize a playlist item (legacy string path or {file, duration} dict)."""
+    if isinstance(entry, str):
+        return {"file": entry, "duration": None}
+    file_path = str(entry.get("file", "")).strip()
+    raw_duration = entry.get("duration")
+    duration: int | None = None
+    if raw_duration is not None and raw_duration != "":
+        val = int(raw_duration)
+        if val > 0:
+            duration = val
+    return {"file": file_path, "duration": duration}
+
+
+def playlist_items(playlist: dict | None) -> list[dict[str, str | int | None]]:
+    """Return normalized playlist items: [{'file': rel, 'duration': int | None}, ...]."""
+    if not playlist:
+        return []
+    items = []
+    for entry in playlist.get(CONF_FILES, []):
+        item = normalize_playlist_item(entry)
+        if item["file"]:
+            items.append(item)
+    return items
+
+
+def playlist_file_names(playlist: dict | None) -> list[str]:
+    """Return just the relative file paths in a playlist."""
+    return [item["file"] for item in playlist_items(playlist)]

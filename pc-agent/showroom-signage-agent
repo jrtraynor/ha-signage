@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import select
 import socket
 import threading
 import time
@@ -51,6 +52,7 @@ FILES_DIR = MEDIA_DIR / "media"
 INDEX = MEDIA_DIR / "index.json"
 M3U = MEDIA_DIR / "playlist.m3u"
 SETTINGS = MEDIA_DIR / "settings.env"
+META = MEDIA_DIR / "playlist_meta.json"
 SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "showroom-mpv.sock")
 
 
@@ -83,6 +85,8 @@ class Watcher(threading.Thread):
         self.paused = False
         self.position = 0.0  # seconds into the current file when last paused/started
         self.since = time.time()
+        self._meta_mtime = None
+        self._meta = {}
 
     def settings(self):
         values = {}
@@ -93,11 +97,31 @@ class Watcher(threading.Thread):
                     values[key] = value
         return values
 
+    def item_meta(self, path):
+        if not path or not META.exists():
+            return {}
+        try:
+            mtime = META.stat().st_mtime_ns
+            if mtime != self._meta_mtime:
+                self._meta = json.loads(META.read_text())
+                self._meta_mtime = mtime
+        except (OSError, ValueError):
+            return {}
+        return self._meta.get(str(Path(path).resolve()), {})
+
+    def target_duration(self, path):
+        meta = self.item_meta(path)
+        if meta.get("duration"):
+            return float(meta["duration"])
+        if meta.get("kind") == "image":
+            return float(self.settings().get("PICTURE_SECONDS", 0)) or None
+        return None
+
     def status(self):
         if self.path is None:
             return {"state": "off"}
         position = self.position + (0 if self.paused else time.time() - self.since)
-        duration = mpv("get_property", "duration")
+        duration = self.target_duration(self.path) or mpv("get_property", "duration")
         if not duration:  # pictures: mpv shows them for image-display-duration
             duration = float(self.settings().get("PICTURE_SECONDS", 0)) or None
         try:
@@ -122,28 +146,64 @@ class Watcher(threading.Thread):
                 self.publish(self.status())
             time.sleep(3)
 
+    def _apply_item_loop(self, path):
+        meta = self.item_meta(path)
+        if meta.get("kind") == "video" and meta.get("duration"):
+            mpv("set_property", "loop-file", "inf")
+        else:
+            mpv("set_property", "loop-file", "no")
+
+    def _check_timer(self):
+        if not self.path or self.paused:
+            return
+        target = self.target_duration(self.path)
+        if target is None:
+            return
+        elapsed = self.position + (time.time() - self.since)
+        if elapsed >= target:
+            self.position = 0.0
+            self.since = time.time()
+            mpv("playlist-next", "force")
+
     def follow(self):
         with socket.socket(socket.AF_UNIX) as sock:
             sock.connect(SOCK)
+            if META.exists():
+                mpv("set_property", "image-display-duration", "inf")
             for i, prop in enumerate(("path", "pause"), start=1):
                 sock.sendall((json.dumps({"command": ["observe_property", i, prop]}) + "\n").encode())
-            for line in sock.makefile():
-                msg = json.loads(line)
-                if msg.get("event") != "property-change":
+            buf = b""
+            while True:
+                readable, _, _ = select.select([sock], [], [], 0.5)
+                if not readable:
+                    self._check_timer()
                     continue
-                now = time.time()
-                if msg["name"] == "path" and msg.get("data") and msg["data"] != self.path:
-                    self.path, self.position, self.since = msg["data"], 0.0, now
-                elif msg["name"] == "pause" and bool(msg.get("data")) != self.paused:
-                    if msg.get("data"):
-                        self.position += now - self.since
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if not raw.strip():
+                        continue
+                    msg = json.loads(raw.decode(errors="replace"))
+                    if msg.get("event") != "property-change":
+                        continue
+                    now = time.time()
+                    if msg["name"] == "path" and msg.get("data") and msg["data"] != self.path:
+                        self.path, self.position, self.since = msg["data"], 0.0, now
+                        self._apply_item_loop(self.path)
+                    elif msg["name"] == "pause" and bool(msg.get("data")) != self.paused:
+                        if msg.get("data"):
+                            self.position += now - self.since
+                        else:
+                            self.since = now
+                        self.paused = bool(msg.get("data"))
                     else:
-                        self.since = now
-                    self.paused = bool(msg.get("data"))
-                else:
-                    continue
-                if self.path:
-                    self.publish(self.status())
+                        continue
+                    if self.path:
+                        self.publish(self.status())
+                self._check_timer()
 
 
 # ---------------------------------------------------------------- playlist
@@ -174,6 +234,7 @@ def sync(playlist):
         FILES_DIR.mkdir(parents=True, exist_ok=True)
         index = json.loads(INDEX.read_text()) if INDEX.exists() else {}
         wanted = []
+        meta = {}
         for item in playlist.get("files", []):
             rel, version = item["name"], item["version"]
             target = safe_target(rel)
@@ -187,6 +248,10 @@ def sync(playlist):
                 index[rel] = version
                 INDEX.write_text(json.dumps(index, indent=1))
             wanted.append(rel)
+            meta[str(target)] = {
+                "kind": item.get("kind"),
+                "duration": item.get("duration"),
+            }
         # remove files that left the playlist
         for path in sorted(FILES_DIR.rglob("*"), reverse=True):
             rel = str(path.relative_to(FILES_DIR))
@@ -202,16 +267,19 @@ def sync(playlist):
         shuffle = "yes" if playlist.get("shuffle", True) else "no"
         m3u = "".join(f"{safe_target(rel)}\n" for rel in wanted)
         settings = f"PICTURE_SECONDS={seconds}\nSHUFFLE={shuffle}\nPLAYLIST={playlist.get('playlist') or ''}\n"
-        key = hashlib.sha1((m3u + settings + json.dumps([index.get(r) for r in wanted])).encode()).hexdigest()
+        meta_json = json.dumps(meta, sort_keys=True)
+        key = hashlib.sha1((m3u + settings + meta_json + json.dumps([index.get(r) for r in wanted])).encode()).hexdigest()
         old_key = (MEDIA_DIR / ".applied").read_text() if (MEDIA_DIR / ".applied").exists() else ""
         M3U.write_text(m3u)
         SETTINGS.write_text(settings)
+        META.write_text(meta_json)
         if key == old_key:
             return
         (MEDIA_DIR / ".applied").write_text(key)
         log.info("playlist %s: %d files, pictures %d s, shuffle %s", playlist.get("playlist"), len(wanted), seconds, shuffle)
         if wanted and mpv("get_property", "pid") is not None:
-            mpv("set_property", "image-display-duration", seconds)
+            mpv("set_property", "image-display-duration", "inf")
+            mpv("set_property", "loop-file", "no")
             mpv("loadlist", str(M3U), "replace")
             if shuffle == "yes":
                 mpv("playlist-shuffle")
