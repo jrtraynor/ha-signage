@@ -43,15 +43,21 @@ from .const import (
     CONF_SCREENS,
     CONF_SHUFFLE,
     DEFAULT_PICTURE_SECONDS,
+    DISPLAY_PLAYLIST_URL,
+    DISPLAY_STATUS_URL,
     DOMAIN,
     IMAGE_EXTENSIONS,
     KIND_CAST,
     KIND_PC,
+    PC_URL_DAYS,
+    RTSP_PROXY_URL,
     THUMB_URL,
     VIDEO_EXTENSIONS,
+    is_rtsp_url,
     normalize_playlist_item,
     playlist_file_names,
     playlist_items,
+    rtsp_stream_id,
 )
 
 UPLOAD_URL = "/api/ha_signage/upload"
@@ -105,6 +111,9 @@ def async_register(hass: HomeAssistant) -> None:
     ):
         websocket_api.async_register_command(hass, command)
     hass.http.register_view(UploadView(hass))
+    hass.http.register_view(RtspProxyView(hass))
+    hass.http.register_view(DisplayPlaylistView(hass))
+    hass.http.register_view(DisplayStatusView(hass))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "ha_signage/state"})
@@ -120,17 +129,24 @@ async def ws_state(hass, connection, msg):
         items = []
         for item in playlist_items(pl):
             rel = item["file"]
-            cached = library.cached_info(rel)
-            items.append(
-                {
-                    "file": rel,
-                    "duration": item["duration"],
-                    "title": library.title(rel),
-                    "kind": library.kind(rel),
-                    "media_duration": cached.get("duration") if cached else None,
-                    "thumb": _sign_thumb(hass, cached),
-                }
-            )
+            is_rtsp = is_rtsp_url(rel)
+            cached = None if is_rtsp else library.cached_info(rel)
+            entry_item = {
+                "file": rel,
+                "duration": item["duration"],
+                "title": item.get("title") or library.title(rel),
+                "kind": library.kind(rel),
+                "media_duration": cached.get("duration") if cached else None,
+                "thumb": _sign_thumb(hass, cached),
+            }
+            if is_rtsp:
+                entry_item["proxy_url"] = async_sign_path(
+                    hass,
+                    RTSP_PROXY_URL.format(stream_id=rtsp_stream_id(rel)),
+                    timedelta(days=PC_URL_DAYS),
+                    use_content_user=True,
+                )
+            items.append(entry_item)
         playlists.append(
             {
                 "name": name,
@@ -178,7 +194,7 @@ async def ws_state(hass, connection, msg):
                 now_title=player.now_showing,
             )
         now_file = item["now_file"]
-        if now_file:
+        if now_file and not is_rtsp_url(now_file):
             info = library.cached_info(now_file) or await library.async_info(now_file)
             item["now_thumb"] = _sign_thumb(hass, info)
         else:
@@ -284,6 +300,9 @@ _PLAYLIST_ITEM = vol.Any(
             vol.Optional("duration", default=None): vol.Any(
                 None, vol.All(vol.Coerce(int), vol.Range(min=1, max=86400))
             ),
+            vol.Optional("title", default=None): vol.Any(
+                None, vol.All(str, vol.Strip, vol.Length(max=80))
+            ),
         }
     ),
 )
@@ -321,6 +340,8 @@ def ws_save_playlist(hass, connection, msg):
         entry_dict: dict = {"file": item["file"]}
         if item["duration"] is not None:
             entry_dict["duration"] = item["duration"]
+        if item.get("title"):
+            entry_dict["title"] = item["title"]
         stored_files.append(entry_dict)
     playlists[name] = {
         CONF_FILES: stored_files,
@@ -470,6 +491,156 @@ class UploadView(HomeAssistantView):
             await hass.async_add_executor_job(part.replace, target)
             saved.append(f"{folder}/{name}" if folder else name)
         return self.json({"saved": saved})
+
+
+def _find_rtsp_url(hass: HomeAssistant, stream_id: str) -> str | None:
+    """Resolve a stream_id only to an RTSP URL configured in a Signage playlist."""
+    try:
+        entry = _entry(hass)
+    except HomeAssistantError:
+        return None
+    for pl in entry.options.get(CONF_PLAYLISTS, {}).values():
+        for item in playlist_items(pl):
+            rel = item["file"]
+            if is_rtsp_url(rel) and rtsp_stream_id(rel) == stream_id:
+                return rel
+    return None
+
+
+class RtspProxyView(HomeAssistantView):
+    """Proxies a configured RTSP stream over HTTP via ffmpeg for remote displays."""
+
+    url = RTSP_PROXY_URL
+    name = f"api:{DOMAIN}:rtsp_proxy"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request, stream_id: str) -> web.StreamResponse:
+        from . import async_get_library
+
+        if not re.fullmatch(r"[0-9a-f]{16}", stream_id):
+            raise web.HTTPNotFound
+        rtsp_url = _find_rtsp_url(self.hass, stream_id)
+        if not rtsp_url:
+            raise web.HTTPNotFound
+        library = await async_get_library(self.hass)
+        if not library.ffmpeg:
+            return self.json_message("ffmpeg is not available on Home Assistant", 503)
+
+        fmt = request.query.get("format", "ts").lower()
+        if fmt == "mp4":
+            content_type = "video/mp4"
+            out_args = [
+                "-c:v", "copy", "-c:a", "aac",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-f", "mp4", "pipe:1",
+            ]
+        else:
+            content_type = "video/mp2t"
+            out_args = [
+                "-c:v", "copy", "-c:a", "aac",
+                "-f", "mpegts", "pipe:1",
+            ]
+
+        proc = await asyncio.create_subprocess_exec(
+            library.ffmpeg,
+            "-hide_banner",
+            "-loglevel", "error",
+            "-rtsp_transport", "tcp",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
+            "-i", rtsp_url,
+            *out_args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        response = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": content_type,
+                "Cache-Control": "no-store",
+            },
+        )
+        await response.prepare(request)
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                await response.write(chunk)
+        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+        return response
+
+
+class DisplayPlaylistView(HomeAssistantView):
+    """HTTP endpoint for display clients that can reach Home Assistant but not MQTT."""
+
+    url = DISPLAY_PLAYLIST_URL
+    name = f"api:{DOMAIN}:display_playlist"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request, screen_id: str) -> web.Response:
+        from .pc import PcScreen
+
+        try:
+            entry = _entry(self.hass)
+        except HomeAssistantError:
+            return self.json_message("Signage is not loaded", 503)
+        player = entry.runtime_data.get(screen_id)
+        if not isinstance(player, PcScreen):
+            return self.json_message(f"No display with ID {screen_id}", 404)
+        player.mark_http_seen()
+        payload = await player.async_build_playlist_payload()
+        commands = player.pop_commands()
+        if commands:
+            payload["commands"] = commands
+        return self.json(payload)
+
+
+class DisplayStatusView(HomeAssistantView):
+    """HTTP status reporting & command polling for non-MQTT display clients."""
+
+    url = DISPLAY_STATUS_URL
+    name = f"api:{DOMAIN}:display_status"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def post(self, request: web.Request, screen_id: str) -> web.Response:
+        from .pc import PcScreen
+
+        try:
+            entry = _entry(self.hass)
+        except HomeAssistantError:
+            return self.json_message("Signage is not loaded", 503)
+        player = entry.runtime_data.get(screen_id)
+        if not isinstance(player, PcScreen):
+            return self.json_message(f"No display with ID {screen_id}", 404)
+        try:
+            data = await request.json()
+        except ValueError:
+            return self.json_message("Invalid JSON body", 400)
+        if not isinstance(data, dict):
+            return self.json_message("Status body must be a JSON object", 400)
+        player.receive_status(data)
+        return self.json({"ok": True, "commands": player.pop_commands()})
 
 
 _TIME = vol.Match(r"^([01]\d|2[0-3]):[0-5]\d$")

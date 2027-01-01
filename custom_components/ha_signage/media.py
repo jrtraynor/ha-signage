@@ -21,7 +21,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, IMAGE_EXTENSIONS, THUMB_URL, VIDEO_EXTENSIONS
+from .const import DOMAIN, IMAGE_EXTENSIONS, THUMB_URL, VIDEO_EXTENSIONS, is_rtsp_url, rtsp_label
 
 _LOGGER = logging.getLogger(__name__)
 _DURATION = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
@@ -122,12 +122,16 @@ class MediaLibrary:
 
     @staticmethod
     def kind(rel: str) -> str:
-        """"video" or "image"."""
+        """"rtsp", "video", or "image"."""
+        if is_rtsp_url(rel):
+            return "rtsp"
         return "video" if Path(rel).suffix.lower() in VIDEO_EXTENSIONS else "image"
 
     @staticmethod
     def title(rel: str) -> str:
-        """The file name without folder and extension."""
+        """The file name without folder and extension, or host/path for RTSP."""
+        if is_rtsp_url(rel):
+            return rtsp_label(rel)
         return Path(rel).stem
 
     async def async_info(self, rel: str) -> dict | None:

@@ -27,8 +27,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-import paho.mqtt.client as mqtt
-
 CONF_FILE = "/etc/showroom/signage.conf"
 log = logging.getLogger("signage")
 
@@ -47,6 +45,14 @@ CONF = read_conf()
 HA_URL = CONF.get("HA_URL", "http://homeassistant.local:8123").rstrip("/")
 SCREEN_ID = CONF["SCREEN_ID"]
 TOPIC = f"{CONF.get('TOPIC_PREFIX', 'ha_signage')}/{SCREEN_ID}"
+TRANSPORT = CONF.get("TRANSPORT", "mqtt" if CONF.get("MQTT_HOST") else "http").lower()
+POLL_SECONDS = int(CONF.get("POLL_SECONDS", "30"))
+PROXY_RTSP = CONF.get("PROXY_RTSP", "yes").lower() not in ("no", "false", "0")
+HA_TOKEN = (
+    Path(CONF["HA_TOKEN_FILE"]).read_text().strip()
+    if CONF.get("HA_TOKEN_FILE")
+    else CONF.get("HA_TOKEN")
+)
 MEDIA_DIR = Path(CONF.get("MEDIA_DIR", "/srv/showroom/signage"))
 FILES_DIR = MEDIA_DIR / "media"
 INDEX = MEDIA_DIR / "index.json"
@@ -107,10 +113,17 @@ class Watcher(threading.Thread):
                 self._meta_mtime = mtime
         except (OSError, ValueError):
             return {}
-        return self._meta.get(str(Path(path).resolve()), {})
+        if path in self._meta:
+            return self._meta[path]
+        try:
+            return self._meta.get(str(Path(path).resolve()), {})
+        except OSError:
+            return {}
 
     def target_duration(self, path):
         meta = self.item_meta(path)
+        if meta.get("kind") == "rtsp":
+            return float(meta["duration"]) if meta.get("duration") else None
         if meta.get("duration"):
             return float(meta["duration"])
         if meta.get("kind") == "image":
@@ -120,14 +133,20 @@ class Watcher(threading.Thread):
     def status(self):
         if self.path is None:
             return {"state": "off"}
+        meta = self.item_meta(self.path)
         position = self.position + (0 if self.paused else time.time() - self.since)
-        duration = self.target_duration(self.path) or mpv("get_property", "duration")
-        if not duration:  # pictures: mpv shows them for image-display-duration
+        duration = self.target_duration(self.path)
+        if not duration and meta.get("kind") != "rtsp":
+            duration = mpv("get_property", "duration")
+        if not duration and meta.get("kind") != "rtsp":  # pictures: mpv shows them for image-display-duration
             duration = float(self.settings().get("PICTURE_SECONDS", 0)) or None
-        try:
-            rel = str(Path(self.path).resolve().relative_to(FILES_DIR.resolve()))
-        except ValueError:
-            rel = Path(self.path).name
+        if meta.get("kind") == "rtsp":
+            rel = meta.get("name") or self.path
+        else:
+            try:
+                rel = str(Path(self.path).resolve().relative_to(FILES_DIR.resolve()))
+            except ValueError:
+                rel = Path(self.path).name
         return {
             "state": "paused" if self.paused else "playing",
             "file": rel,
@@ -233,9 +252,23 @@ def sync(playlist):
     with sync_lock:
         FILES_DIR.mkdir(parents=True, exist_ok=True)
         index = json.loads(INDEX.read_text()) if INDEX.exists() else {}
-        wanted = []
+        wanted_local = []
+        m3u_entries = []
         meta = {}
         for item in playlist.get("files", []):
+            if item.get("kind") == "rtsp":
+                stream_url = (
+                    (HA_URL + item["proxy_url"])
+                    if (PROXY_RTSP and item.get("proxy_url"))
+                    else item["url"]
+                )
+                m3u_entries.append(stream_url)
+                meta[stream_url] = {
+                    "kind": "rtsp",
+                    "duration": item.get("duration"),
+                    "name": item.get("name"),
+                }
+                continue
             rel, version = item["name"], item["version"]
             target = safe_target(rel)
             if index.get(rel) != version or not target.exists():
@@ -247,15 +280,16 @@ def sync(playlist):
                     continue
                 index[rel] = version
                 INDEX.write_text(json.dumps(index, indent=1))
-            wanted.append(rel)
+            wanted_local.append(rel)
+            m3u_entries.append(str(target))
             meta[str(target)] = {
                 "kind": item.get("kind"),
                 "duration": item.get("duration"),
             }
-        # remove files that left the playlist
+        # remove local files that left the playlist
         for path in sorted(FILES_DIR.rglob("*"), reverse=True):
             rel = str(path.relative_to(FILES_DIR))
-            if path.is_file() and rel not in wanted:
+            if path.is_file() and rel not in wanted_local:
                 log.info("removing %s", rel)
                 path.unlink()
                 index.pop(rel, None)
@@ -265,10 +299,10 @@ def sync(playlist):
 
         seconds = int(playlist.get("picture_seconds") or 150)
         shuffle = "yes" if playlist.get("shuffle", True) else "no"
-        m3u = "".join(f"{safe_target(rel)}\n" for rel in wanted)
+        m3u = "".join(f"{entry}\n" for entry in m3u_entries)
         settings = f"PICTURE_SECONDS={seconds}\nSHUFFLE={shuffle}\nPLAYLIST={playlist.get('playlist') or ''}\n"
         meta_json = json.dumps(meta, sort_keys=True)
-        key = hashlib.sha1((m3u + settings + meta_json + json.dumps([index.get(r) for r in wanted])).encode()).hexdigest()
+        key = hashlib.sha1((m3u + settings + meta_json + json.dumps([index.get(r) for r in wanted_local])).encode()).hexdigest()
         old_key = (MEDIA_DIR / ".applied").read_text() if (MEDIA_DIR / ".applied").exists() else ""
         M3U.write_text(m3u)
         SETTINGS.write_text(settings)
@@ -276,8 +310,8 @@ def sync(playlist):
         if key == old_key:
             return
         (MEDIA_DIR / ".applied").write_text(key)
-        log.info("playlist %s: %d files, pictures %d s, shuffle %s", playlist.get("playlist"), len(wanted), seconds, shuffle)
-        if wanted and mpv("get_property", "pid") is not None:
+        log.info("playlist %s: %d items, pictures %d s, shuffle %s", playlist.get("playlist"), len(m3u_entries), seconds, shuffle)
+        if m3u_entries and mpv("get_property", "pid") is not None:
             mpv("set_property", "image-display-duration", "inf")
             mpv("set_property", "loop-file", "no")
             mpv("loadlist", str(M3U), "replace")
@@ -286,11 +320,64 @@ def sync(playlist):
                 mpv("playlist-play-index", 0)
 
 
-# ---------------------------------------------------------------- MQTT
+# ---------------------------------------------------------------- commands & transport
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+def handle_command(command):
+    command = command.strip()
+    if command == "play":
+        mpv("set_property", "pause", False)
+    elif command == "pause":
+        mpv("set_property", "pause", True)
+    elif command == "next":
+        mpv("playlist-next", "force")
+    elif command == "previous":
+        mpv("playlist-prev", "force")
+
+
+def ha_request(path, method="GET", body=None):
+    headers = {}
+    if HA_TOKEN:
+        headers["Authorization"] = f"Bearer {HA_TOKEN}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(HA_URL + path, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
+def run_http():
+    """Poll Home Assistant over HTTP when MQTT is unreachable."""
+    playlist_path = f"/api/ha_signage/display/{SCREEN_ID}/playlist"
+    status_path = f"/api/ha_signage/display/{SCREEN_ID}/status"
+
+    def publish(status):
+        try:
+            res = ha_request(status_path, method="POST", body=status)
+            for cmd in res.get("commands", []):
+                handle_command(cmd)
+        except (OSError, ValueError) as err:
+            log.warning("HTTP status failed: %s", err)
+
+    watcher = Watcher(publish)
+    watcher.start()
+    log.info("HTTP transport active: polling %s every %d s", HA_URL + playlist_path, POLL_SECONDS)
+    while True:
+        try:
+            playlist = ha_request(playlist_path)
+            for cmd in playlist.get("commands", []):
+                handle_command(cmd)
+            sync(playlist)
+        except (OSError, ValueError) as err:
+            log.warning("HTTP playlist poll failed: %s", err)
+        time.sleep(POLL_SECONDS)
+
+
+def run_mqtt():
+    import paho.mqtt.client as mqtt
+
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"signage-{SCREEN_ID}")
     password = Path(CONF["MQTT_PASSWORD_FILE"]).read_text().strip() if CONF.get("MQTT_PASSWORD_FILE") else None
     if CONF.get("MQTT_USER"):
@@ -317,15 +404,7 @@ def main():
                 return
             threading.Thread(target=sync, args=(playlist,), daemon=True).start()
         elif msg.topic.endswith("/command"):
-            command = msg.payload.decode(errors="replace").strip()
-            if command == "play":
-                mpv("set_property", "pause", False)
-            elif command == "pause":
-                mpv("set_property", "pause", True)
-            elif command == "next":
-                mpv("playlist-next", "force")
-            elif command == "previous":
-                mpv("playlist-prev", "force")
+            handle_command(msg.payload.decode(errors="replace"))
 
     client.on_connect = on_connect
     client.on_message = on_message
@@ -333,6 +412,14 @@ def main():
     watcher.start()
     client.connect_async(CONF.get("MQTT_HOST", "homeassistant.local"), int(CONF.get("MQTT_PORT", 1883)))
     client.loop_forever(retry_first_connection=True)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if TRANSPORT == "http":
+        run_http()
+    else:
+        run_mqtt()
 
 
 if __name__ == "__main__":

@@ -250,15 +250,18 @@ class SignageOptionsFlow(OptionsFlow):
                     for screen in options[CONF_SCREENS].values():
                         if screen.get(CONF_PLAYLIST) == current:
                             screen[CONF_PLAYLIST] = name
-                existing_durations = {
-                    it["file"]: it["duration"]
+                existing_items = {
+                    it["file"]: it
                     for it in playlist_items(playlists.get(current, {}))
                 }
                 saved_files = []
                 for rel in user_input.get(CONF_FILES, []):
+                    prev = existing_items.get(rel, {})
                     entry_dict: dict = {"file": rel}
-                    if existing_durations.get(rel) is not None:
-                        entry_dict["duration"] = existing_durations[rel]
+                    if prev.get("duration") is not None:
+                        entry_dict["duration"] = prev["duration"]
+                    if prev.get("title"):
+                        entry_dict["title"] = prev["title"]
                     saved_files.append(entry_dict)
                 playlists[name] = {
                     CONF_FILES: saved_files,
