@@ -18,6 +18,9 @@ const STYLE = `
   border-bottom:var(--app-header-border-bottom, none); }
 .toolbar { height:var(--header-height, 56px); display:flex; align-items:center; gap:4px; padding:0 12px; box-sizing:border-box; }
 .toolbar .title { font-size:20px; font-weight:400; margin-left:8px; flex:1; }
+.toolbar .admin-link { background:none; border:none; color:inherit; opacity:.88; cursor:pointer; display:inline-flex; align-items:center; gap:6px;
+  font:inherit; font-size:14px; font-weight:500; padding:6px 12px; border-radius:18px; text-decoration:none; }
+.toolbar .admin-link:hover { opacity:1; background:rgba(255,255,255,.12); }
 .tabs { display:flex; padding:0 8px; }
 .tab { background:none; border:none; color:inherit; opacity:.75; font:inherit; font-size:14px; font-weight:500; letter-spacing:.03em;
   text-transform:uppercase; padding:12px 16px; cursor:pointer; border-bottom:2px solid transparent; }
@@ -121,6 +124,10 @@ input[type=time] { font:inherit; font-size:15px; color:var(--primary-text-color)
 .pl-item .dur-field input { width:115px; padding:6px 8px; font-size:13px; background:var(--card-background-color); }
 .pl-item .rm { background:none; border:none; color:var(--secondary-text-color); cursor:pointer; padding:4px; line-height:0; border-radius:50%; }
 .pl-item .rm:hover { color:var(--error-color, #db4437); }
+.pl-item .drag-handle { color:var(--secondary-text-color); cursor:grab; display:inline-flex; align-items:center; padding:2px; flex-shrink:0; }
+.pl-item .drag-handle:active { cursor:grabbing; }
+.pl-item.dragging { opacity:.4; }
+.pl-item.drag-over { outline:2px solid var(--primary-color); outline-offset:-2px; }
 `;
 
 class SignagePanel extends HTMLElement {
@@ -136,6 +143,7 @@ class SignagePanel extends HTMLElement {
     this._playlistPath = "";
     this._folderCache = new Map(); // path -> { path, folders, files }
     this._loadingFolder = null;
+    this._scanToken = 0;
     this._fileMeta = new Map(); // rel -> { name, title, kind, duration, thumb }
     this._beforeUnload = (e) => { if (this._dirty()) { e.preventDefault(); e.returnValue = ""; } };
     this._keydown = (e) => {
@@ -223,7 +231,11 @@ class SignagePanel extends HTMLElement {
 
   async _browse(path, force = false) {
     const clean = String(path || "").replace(/^\/+|\/+$/g, "");
-    if (!force && this._folderCache.has(clean)) return this._folderCache.get(clean);
+    if (!force && this._folderCache.has(clean)) {
+      const cached = this._folderCache.get(clean);
+      this._scanUncached(clean);
+      return cached;
+    }
     if (this._loadingFolder === clean) return null;
     this._loadingFolder = clean;
     this._render();
@@ -231,6 +243,9 @@ class SignagePanel extends HTMLElement {
       const res = await this._hass.callWS({ type: "ha_signage/browse", path: clean });
       this._folderCache.set(clean, res);
       for (const f of res.files || []) this._fileMeta.set(f.name, f);
+      this._loadingFolder = null;
+      this._render();
+      this._scanUncached(clean);
       return res;
     } catch (err) {
       this._toast(err.message || String(err));
@@ -239,11 +254,51 @@ class SignagePanel extends HTMLElement {
         if (this._tab === "media" && this._mediaPath === clean) this._mediaPath = "";
         if (this._tab === "playlists" && this._playlistPath === clean) this._playlistPath = "";
       }
-      return null;
-    } finally {
-      if (this._loadingFolder === clean) this._loadingFolder = null;
+      this._loadingFolder = null;
       this._render();
+      return null;
     }
+  }
+
+  async _scanUncached(path) {
+    const entry = this._folderCache.get(path);
+    if (!entry) return;
+    const pending = (entry.files || []).filter((f) => !f.scanned).map((f) => f.name);
+    if (!pending.length) return;
+    const token = ++this._scanToken;
+    for (let i = 0; i < pending.length; i += 4) {
+      if (token !== this._scanToken) return;
+      const activePath = this._tab === "media" ? this._mediaPath : this._tab === "playlists" ? this._playlistPath : null;
+      if (activePath !== path) return;
+      const batch = pending.slice(i, i + 4);
+      try {
+        const res = await this._hass.callWS({ type: "ha_signage/scan_files", files: batch });
+        if (token !== this._scanToken) return;
+        const updates = new Map((res.files || []).map((f) => [f.name, f]));
+        entry.files = entry.files.map((f) => updates.get(f.name) || f);
+        for (const f of updates.values()) {
+          this._fileMeta.set(f.name, f);
+          this._patchTile(f);
+        }
+        if (this._tab === "playlists") this._updateEditbar();
+      } catch (_) {
+        return;
+      }
+    }
+  }
+
+  _patchTile(f) {
+    const sel = CSS.escape(f.name);
+    this._content.querySelectorAll(`.tile[data-name="${sel}"]`).forEach((tile) => {
+      const thumb = tile.querySelector(".thumb");
+      if (thumb) {
+        thumb.innerHTML = `${f.thumb ? `<img src="${esc(f.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${f.kind === "video" ? "mdi:movie-outline" : "mdi:file-image"}"></ha-icon>`}${f.kind === "video" ? `<span class="badge">▶ ${fmtTime(f.duration)}</span>` : ""}`;
+      }
+    });
+    this._content.querySelectorAll(`.pl-item[data-file="${sel}"]`).forEach((row) => {
+      const thumb = row.querySelector(".mini-thumb");
+      if (thumb && f.thumb) thumb.innerHTML = `<img src="${esc(f.thumb)}" loading="lazy" alt="">`;
+    });
   }
 
   _breadcrumbsHtml(path) {
@@ -274,6 +329,10 @@ class SignagePanel extends HTMLElement {
         <div class="toolbar">
           ${has("ha-menu-button") ? "<ha-menu-button></ha-menu-button>" : ""}
           <div class="title">Signage</div>
+          <a class="admin-link" href="/config/integrations/integration/ha_signage" title="Signage admin tools (Configure displays, playlists &amp; schedules)">
+            <ha-icon icon="mdi:cog" style="--mdc-icon-size:20px"></ha-icon>
+            <span>Admin</span>
+          </a>
         </div>
         <div class="tabs">
           <button class="tab" data-tab="screens">Screens</button>
@@ -285,6 +344,12 @@ class SignagePanel extends HTMLElement {
     this._content = this.shadowRoot.querySelector(".content");
     const menu = this.shadowRoot.querySelector("ha-menu-button");
     if (menu) { menu.hass = this._hass; menu.narrow = this._narrow; }
+    this.shadowRoot.querySelector(".admin-link")?.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      history.pushState(null, "", "/config/integrations/integration/ha_signage");
+      window.dispatchEvent(new Event("location-changed"));
+    });
     this.shadowRoot.querySelectorAll(".tab").forEach((tab) =>
       tab.addEventListener("click", () => { this._tab = tab.dataset.tab; this._render(); }));
     // drop pictures or videos anywhere on the Media tab to upload them
@@ -569,7 +634,8 @@ class SignagePanel extends HTMLElement {
       const isVid = m.kind === "video";
       const folder = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
       const sub = [isVid ? `Video${m.duration ? ` · ${fmtTime(m.duration)}` : ""}` : "Image", folder].filter(Boolean).join(" · ");
-      return `<div class="pl-item" data-file="${esc(rel)}">
+      return `<div class="pl-item" draggable="true" data-file="${esc(rel)}">
+        <span class="drag-handle" title="Drag to reorder"><ha-icon icon="mdi:drag" style="--mdc-icon-size:20px"></ha-icon></span>
         <div class="mini-thumb">${m.thumb ? `<img src="${esc(m.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${isVid ? "mdi:movie-outline" : "mdi:file-image"}"></ha-icon>`}</div>
         <div class="info">
           <div class="ititle" title="${esc(rel)}">${esc(m.title)}</div>
@@ -585,7 +651,8 @@ class SignagePanel extends HTMLElement {
     }).join("")}</div>`;
   }
 
-  _bindSelectedItems(root, d, onRemoved) {
+  _bindSelectedItems(root, d, onChanged) {
+    let draggedFile = null;
     root.querySelectorAll(".pl-item").forEach((row) => {
       const rel = row.dataset.file;
       row.querySelector(".item-dur").addEventListener("input", (e) => {
@@ -595,7 +662,38 @@ class SignagePanel extends HTMLElement {
       });
       row.querySelector(".rm").addEventListener("click", () => {
         d.items.delete(rel);
-        onRemoved(rel);
+        onChanged(rel);
+      });
+      row.addEventListener("dragstart", (e) => {
+        if (e.target.closest("input, button")) { e.preventDefault(); return; }
+        draggedFile = rel;
+        row.classList.add("dragging");
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", rel);
+      });
+      row.addEventListener("dragover", (e) => {
+        if (!draggedFile || draggedFile === rel) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        row.classList.add("drag-over");
+      });
+      row.addEventListener("dragleave", () => row.classList.remove("drag-over"));
+      row.addEventListener("drop", (e) => {
+        e.preventDefault();
+        row.classList.remove("drag-over");
+        if (!draggedFile || draggedFile === rel) return;
+        const entries = [...d.items.entries()];
+        const fromIdx = entries.findIndex(([k]) => k === draggedFile);
+        const toIdx = entries.findIndex(([k]) => k === rel);
+        if (fromIdx < 0 || toIdx < 0) return;
+        const [moved] = entries.splice(fromIdx, 1);
+        entries.splice(toIdx, 0, moved);
+        d.items = new Map(entries);
+        onChanged();
+      });
+      row.addEventListener("dragend", () => {
+        draggedFile = null;
+        root.querySelectorAll(".pl-item").forEach((r) => r.classList.remove("dragging", "drag-over"));
       });
     });
   }
@@ -811,7 +909,7 @@ class SignagePanel extends HTMLElement {
             <div class="label">${esc(dir.name)}</div>
           </div>`).join("")}${files.map((f) => {
           const used = usedBy(f.name);
-          return `<div class="tile" title="${esc(f.name)}">
+          return `<div class="tile" data-name="${esc(f.name)}" title="${esc(f.name)}">
             <div class="thumb">${f.thumb ? `<img src="${esc(f.thumb)}" loading="lazy" alt="">` : `<ha-icon icon="${f.kind === "video" ? "mdi:movie-outline" : "mdi:file-image"}"></ha-icon>`}
               ${f.kind === "video" ? `<span class="badge">▶ ${fmtTime(f.duration)}</span>` : ""}</div>
             <div class="label">${esc(f.title)}</div>

@@ -93,6 +93,7 @@ def async_register(hass: HomeAssistant) -> None:
     for command in (
         ws_state,
         ws_browse,
+        ws_scan_files,
         ws_save_playlist,
         ws_delete_playlist,
         ws_set_screen,
@@ -209,7 +210,7 @@ async def ws_state(hass, connection, msg):
 )
 @websocket_api.async_response
 async def ws_browse(hass, connection, msg):
-    """List subfolders and scan media only in the requested folder."""
+    """List immediate subfolders and files in one folder without blocking on ffmpeg."""
     from . import async_get_library
 
     library = await async_get_library(hass)
@@ -219,23 +220,59 @@ async def ws_browse(hass, connection, msg):
     except (ValueError, FileNotFoundError) as err:
         connection.send_error(msg["id"], "not_found", str(err))
         return
-    limit = asyncio.Semaphore(4)
+    files = []
+    for rel in rels:
+        cached = library.cached_info(rel)
+        files.append(
+            {
+                "name": rel,
+                "title": library.title(rel),
+                "kind": library.kind(rel),
+                "duration": cached.get("duration") if cached else None,
+                "thumb": _sign_thumb(hass, cached),
+                "scanned": cached is not None,
+            }
+        )
+    connection.send_result(
+        msg["id"],
+        {"path": path, "folders": folders, "files": files},
+    )
 
-    async def describe(rel: str) -> dict:
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_signage/scan_files",
+        vol.Required("files"): [vol.All(str, vol.Strip, vol.Length(min=1))],
+    }
+)
+@websocket_api.async_response
+async def ws_scan_files(hass, connection, msg):
+    """Generate thumbnails and durations for a small batch of uncached files."""
+    from . import async_get_library
+
+    library = await async_get_library(hass)
+    limit = asyncio.Semaphore(2)
+
+    async def scan_one(rel: str) -> dict | None:
+        if not await library.async_file_exists(rel):
+            return None
         async with limit:
             info = await library.async_info(rel)
+        if info is None:
+            return None
         return {
             "name": rel,
             "title": library.title(rel),
             "kind": library.kind(rel),
-            "duration": info and info.get("duration"),
+            "duration": info.get("duration"),
             "thumb": _sign_thumb(hass, info),
+            "scanned": True,
         }
 
-    files = await asyncio.gather(*(describe(rel) for rel in rels))
+    results = await asyncio.gather(*(scan_one(rel) for rel in msg["files"][:12]))
     connection.send_result(
         msg["id"],
-        {"path": path, "folders": folders, "files": files},
+        {"files": [r for r in results if r is not None]},
     )
 
 

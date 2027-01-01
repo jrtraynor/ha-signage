@@ -78,8 +78,8 @@ class MediaLibrary:
         return target
 
     def _list_folder(self, folder: str = "") -> tuple[list[dict[str, str]], list[str]]:
-        root = self.root.resolve()
-        target = self.resolve_folder(folder)
+        cleaned = folder.strip().strip("/")
+        target = self.resolve_folder(cleaned)
         folders: list[dict[str, str]] = []
         files: list[str] = []
         with os.scandir(target) as it:
@@ -87,14 +87,13 @@ class MediaLibrary:
                 if entry.name.startswith("."):
                     continue
                 try:
+                    rel = f"{cleaned}/{entry.name}" if cleaned else entry.name
                     if entry.is_dir():
-                        rel = Path(entry.path).resolve().relative_to(root).as_posix()
                         folders.append({"name": entry.name, "path": rel})
                     elif entry.is_file():
                         if Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
-                            rel = Path(entry.path).resolve().relative_to(root).as_posix()
                             files.append(rel)
-                except (OSError, ValueError):
+                except OSError:
                     continue
         folders.sort(key=lambda d: d["name"].lower())
         files.sort(key=str.lower)

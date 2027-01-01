@@ -62,6 +62,13 @@ CONF_KEEP_ON = "keep_on"
 CONF_SCHEDULE_MODE = "schedule_mode"
 MODES = ["default", "own", "none"]
 
+SECONDS = NumberSelector(
+    NumberSelectorConfig(min=1, max=86400, step=1, mode=NumberSelectorMode.BOX)
+)
+SECONDS_OR_ZERO = NumberSelector(
+    NumberSelectorConfig(min=0, max=86400, step=1, mode=NumberSelectorMode.BOX)
+)
+
 
 def _days_selector():
     return SelectSelector(
